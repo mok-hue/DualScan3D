@@ -7,7 +7,7 @@ import RealityKit
 final class LidarScannerController: ObservableObject {
     @Published var isScanning = true
     @Published var showMeshOverlay = true
-    @Published var captureColor = true
+    @Published var textureMode: LidarTextureMode = .hdTexture
     @Published var maxDistanceMeters: Double = 3.5
     @Published var anchorCount = 0
     @Published var triangleCount = 0
@@ -66,15 +66,20 @@ final class LidarScannerController: ObservableObject {
         }
     }
 
-    func captureCurrentSnapshot() -> (anchors: [ARMeshAnchor], cameraPos: SIMD3<Float>, keyframes: [LidarColorKeyframe]) {
+    func captureCurrentSnapshot() -> (
+        anchors: [ARMeshAnchor],
+        cameraPos: SIMD3<Float>,
+        keyframes: [LidarColorKeyframe],
+        mode: LidarTextureMode
+    ) {
         guard let frame = arView?.session.currentFrame else {
-            return ([], .zero, [])
+            return ([], .zero, [], textureMode)
         }
         let anchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
         let camCol = frame.camera.transform.columns.3
         let camPos = SIMD3<Float>(camCol.x, camCol.y, camCol.z)
-        let keyframes = captureColor ? colorRecorder.snapshotKeyframes() : []
-        return (anchors, camPos, keyframes)
+        let keyframes = (textureMode == .none) ? [] : colorRecorder.snapshotKeyframes()
+        return (anchors, camPos, keyframes, textureMode)
     }
 }
 
@@ -95,7 +100,10 @@ private struct LidarARViewContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ARView, context: Context) {
-        context.coordinator.setColorCaptureEnabled(controller.captureColor && controller.isScanning)
+        context.coordinator.updateCaptureConfig(
+            enabled: controller.textureMode != .none && controller.isScanning,
+            captureHD: controller.textureMode == .hdTexture
+        )
         controller.updateOverlay()
     }
 
@@ -107,7 +115,8 @@ private struct LidarARViewContainer: UIViewRepresentable {
         let controller: LidarScannerController
         let recorder: LidarColorFrameRecorder
         private let flagLock = NSLock()
-        private var colorEnabled = true
+        private var captureEnabled = true
+        private var captureHD = true
         private var lastStatsUpdate: CFTimeInterval = 0
 
         @MainActor
@@ -116,20 +125,22 @@ private struct LidarARViewContainer: UIViewRepresentable {
             self.recorder = controller.colorRecorder
         }
 
-        func setColorCaptureEnabled(_ enabled: Bool) {
+        func updateCaptureConfig(enabled: Bool, captureHD: Bool) {
             flagLock.lock()
-            colorEnabled = enabled
+            self.captureEnabled = enabled
+            self.captureHD = captureHD
             flagLock.unlock()
         }
 
         func session(_ session: ARSession, didUpdate frame: ARFrame) {
             flagLock.lock()
-            let shouldRecordColor = colorEnabled
+            let shouldRecord = captureEnabled
+            let wantHD = captureHD
             flagLock.unlock()
 
             var kfCount = recorder.count
-            if shouldRecordColor {
-                kfCount = recorder.considerFrame(frame)
+            if shouldRecord {
+                kfCount = recorder.considerFrame(frame, captureHD: wantHD)
             }
 
             let now = CFAbsoluteTimeGetCurrent()
@@ -207,8 +218,10 @@ struct LidarMeshScannerView: View {
                         HStack(spacing: 6) {
                             Text("\(controller.triangleCount) полиг.")
                                 .foregroundStyle(.indigo)
-                            if controller.captureColor {
-                                Text("• 🎨 \(controller.colorKeyframeCount)")
+                            if controller.textureMode != .none {
+                                Text(controller.textureMode == .hdTexture
+                                     ? "• 📸 \(controller.colorKeyframeCount) HD"
+                                     : "• 🎨 \(controller.colorKeyframeCount)")
                                     .foregroundStyle(.cyan)
                             }
                         }
@@ -219,16 +232,6 @@ struct LidarMeshScannerView: View {
                     .background(.ultraThinMaterial, in: Capsule())
 
                     Spacer(minLength: 4)
-
-                    Button {
-                        controller.captureColor.toggle()
-                    } label: {
-                        Image(systemName: controller.captureColor ? "paintpalette.fill" : "paintpalette")
-                            .font(.headline)
-                            .foregroundStyle(controller.captureColor ? .cyan : .secondary)
-                            .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
 
                     Button {
                         controller.showMeshOverlay.toggle()
@@ -244,7 +247,33 @@ struct LidarMeshScannerView: View {
                 Spacer()
 
                 // Bottom HUD
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
+                    // Texture Quality Picker (HD Фото / Цвет вершин / Без цвета)
+                    HStack(spacing: 6) {
+                        ForEach(LidarTextureMode.allCases) { mode in
+                            let selected = (controller.textureMode == mode)
+                            Button {
+                                controller.textureMode = mode
+                            } label: {
+                                Text(mode.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        selected ? Color.cyan.opacity(0.26) : Color.black.opacity(0.42),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(selected ? Color.cyan : Color.white.opacity(0.16), lineWidth: 1)
+                                    )
+                                    .foregroundStyle(selected ? .cyan : .white.opacity(0.85))
+                            }
+                        }
+                    }
+
+                    // Distance Filter
                     VStack(spacing: 4) {
                         HStack {
                             Text("Фильтр дальности при сохранении:")
@@ -261,6 +290,7 @@ struct LidarMeshScannerView: View {
                     .padding(12)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
+                    // Action Buttons
                     HStack(spacing: 12) {
                         Button {
                             controller.resetScan()
@@ -287,7 +317,7 @@ struct LidarMeshScannerView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.circle.fill")
-                                Text(controller.captureColor ? "Сохранить с цветом" : "Сохранить 3D")
+                                Text(saveButtonTitle)
                                     .font(.headline)
                             }
                             .frame(maxWidth: .infinity)
@@ -306,10 +336,10 @@ struct LidarMeshScannerView: View {
 
             if isExporting {
                 ZStack {
-                    Color.black.opacity(0.6).ignoresSafeArea()
+                    Color.black.opacity(0.62).ignoresSafeArea()
                     VStack(spacing: 14) {
                         ProgressView()
-                            .tint(.indigo)
+                            .tint(.cyan)
                             .scaleEffect(1.4)
                         Text(exportStageText)
                             .font(.headline)
@@ -331,6 +361,14 @@ struct LidarMeshScannerView: View {
         }
     }
 
+    private var saveButtonTitle: String {
+        switch controller.textureMode {
+        case .hdTexture: return "Сохранить (HD Фото)"
+        case .vertexColor: return "Сохранить с цветом"
+        case .none: return "Сохранить 3D"
+        }
+    }
+
     private func saveLidarMesh() {
         let captured = controller.captureCurrentSnapshot()
         guard !captured.anchors.isEmpty else {
@@ -339,45 +377,79 @@ struct LidarMeshScannerView: View {
         }
 
         isExporting = true
-        exportStageText = captured.keyframes.isEmpty
-            ? "Сборка USDZ / STL / OBJ / PLY…"
-            : "Проецирование цвета с \(captured.keyframes.count) кадров камеры…"
+        switch captured.mode {
+        case .hdTexture:
+            exportStageText = captured.keyframes.isEmpty
+                ? "Сборка USDZ / STL / OBJ / PLY…"
+                : "Выбор лучших ракурсов и сборка HD UV-атласа (\(captured.keyframes.count) кадров)…"
+        case .vertexColor:
+            exportStageText = "Проецирование цвета вершин (\(captured.keyframes.count) кадров)…"
+        case .none:
+            exportStageText = "Сборка USDZ / STL / OBJ / PLY…"
+        }
+
         let maxDist = Float(controller.maxDistanceMeters)
 
         Task {
             defer { isExporting = false }
             do {
-                let coloredMesh = await Task.detached(priority: .userInitiated) { () -> RawMeshData in
-                    // Extract in world space first so ARKit camera projections align exactly
+                let processed = await Task.detached(priority: .userInitiated) { () -> (mesh: RawMeshData, detailNote: String) in
                     var mesh = MeshExporter.extractMesh(
                         from: captured.anchors,
                         maxDistanceMeters: maxDist,
                         referenceOrigin: captured.cameraPos,
                         centerAtOrigin: false
                     )
-                    if !mesh.isEmpty && !captured.keyframes.isEmpty {
-                        LidarColorizer.applyColors(to: &mesh, keyframes: captured.keyframes)
+                    guard !mesh.isEmpty else {
+                        return (mesh, "")
                     }
-                    mesh.centerAtOrigin()
-                    return mesh
+
+                    switch captured.mode {
+                    case .hdTexture:
+                        if let baked = LidarTextureBaker.bakeHDTextureAtlas(from: mesh, keyframes: captured.keyframes) {
+                            var finalMesh = baked.mesh
+                            finalMesh.centerAtOrigin()
+                            let note = "HD-фототекстура \(baked.atlasWidth)×\(baked.atlasHeight) по \(baked.usedKeyframeCount) кадрам"
+                            return (finalMesh, note)
+                        } else if !captured.keyframes.isEmpty {
+                            // Graceful fallback to vertex colors if HD frames were unavailable
+                            LidarColorizer.applyColors(to: &mesh, keyframes: captured.keyframes)
+                            mesh.centerAtOrigin()
+                            return (mesh, "цвет вершин по \(captured.keyframes.count) кадрам")
+                        } else {
+                            mesh.centerAtOrigin()
+                            return (mesh, "без цвета")
+                        }
+
+                    case .vertexColor:
+                        if !captured.keyframes.isEmpty {
+                            LidarColorizer.applyColors(to: &mesh, keyframes: captured.keyframes)
+                            mesh.centerAtOrigin()
+                            return (mesh, "цвет вершин по \(captured.keyframes.count) кадрам")
+                        } else {
+                            mesh.centerAtOrigin()
+                            return (mesh, "без цвета")
+                        }
+
+                    case .none:
+                        mesh.centerAtOrigin()
+                        return (mesh, "без цвета")
+                    }
                 }.value
 
-                guard !coloredMesh.isEmpty else {
+                guard !processed.mesh.isEmpty else {
                     errorMessage = "В радиусе \(String(format: "%.1f", maxDist)) м от камеры не нашлось полигонов. Увеличьте дальность."
                     return
                 }
 
-                exportStageText = "Запекание цветового атласа USDZ / STL / OBJ / PLY…"
+                exportStageText = "Запись USDZ / STL / OBJ / PLY…"
 
-                let colorNote = captured.keyframes.isEmpty
-                    ? "без цвета"
-                    : "цвет по \(captured.keyframes.count) кадрам"
                 let item = try await scansManager.saveMeshScan(
-                    mesh: coloredMesh,
+                    mesh: processed.mesh,
                     mode: .lidarMesh,
                     defaultNamePrefix: "LiDAR",
                     baseFileName: "lidar_mesh",
-                    notes: "LiDAR 3D-сетка (радиус до \(String(format: "%.1f", maxDist)) м, \(colorNote))"
+                    notes: "LiDAR 3D-сетка (до \(String(format: "%.1f", maxDist)) м, \(processed.detailNote))"
                 )
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 onSaved(item)

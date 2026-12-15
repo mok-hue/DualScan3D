@@ -254,11 +254,16 @@ enum MeshExporter {
             if foundTextureData == nil,
                let firstMat = geometry.firstMaterial {
                 if let img = firstMat.diffuse.contents as? UIImage {
-                    foundTextureData = img.pngData()
+                    foundTextureData = (max(img.size.width, img.size.height) > 1400)
+                        ? img.jpegData(compressionQuality: 0.90)
+                        : img.pngData()
                 } else if let raw = firstMat.diffuse.contents,
                           CFGetTypeID(raw as CFTypeRef) == CGImage.typeID {
                     let cg = raw as! CGImage
-                    foundTextureData = UIImage(cgImage: cg).pngData()
+                    let ui = UIImage(cgImage: cg)
+                    foundTextureData = (max(cg.width, cg.height) > 1400)
+                        ? ui.jpegData(compressionQuality: 0.90)
+                        : ui.pngData()
                 }
             }
 
@@ -622,7 +627,11 @@ enum MeshExporter {
             material.diffuse.contents = texImage
             material.diffuse.wrapS = .clamp
             material.diffuse.wrapT = .clamp
-            material.roughness.contents = NSNumber(value: 0.65)
+            material.diffuse.magnificationFilter = .linear
+            material.diffuse.minificationFilter = .linear
+            material.diffuse.mipFilter = .linear
+            material.diffuse.maxAnisotropy = 8
+            material.roughness.contents = NSNumber(value: 0.70)
             material.metalness.contents = NSNumber(value: 0.04)
             material.isDoubleSided = true
             geometry.materials = [material]
@@ -766,11 +775,15 @@ enum MeshExporter {
         let hasPhotoTexture = (prepared.texturePNGData != nil && prepared.texCoords?.count == prepared.vertices.count)
         let dir = url.deletingLastPathComponent()
         let stem = url.deletingPathExtension().lastPathComponent
+        let isJPEG: Bool = {
+            guard let d = prepared.texturePNGData, d.count >= 2 else { return false }
+            return d[0] == 0xFF && d[1] == 0xD8
+        }()
         let mtlFileName = "\(stem).mtl"
-        let texFileName = "\(stem)_tex.png"
+        let texFileName = isJPEG ? "\(stem)_tex.jpg" : "\(stem)_tex.png"
 
-        if hasPhotoTexture, let pngData = prepared.texturePNGData {
-            try pngData.write(to: dir.appendingPathComponent(texFileName), options: .atomic)
+        if hasPhotoTexture, let texData = prepared.texturePNGData {
+            try texData.write(to: dir.appendingPathComponent(texFileName), options: .atomic)
             let mtlContent = """
             # DualScan3D Material
             newmtl DualScan3D_Mat
@@ -795,7 +808,7 @@ enum MeshExporter {
             lines.append("usemtl DualScan3D_Mat")
         }
 
-        if let colors = prepared.colors, colors.count == prepared.vertices.count {
+        if !hasPhotoTexture, let colors = prepared.colors, colors.count == prepared.vertices.count {
             for i in 0..<prepared.vertices.count {
                 let v = prepared.vertices[i] * scale
                 let c = colors[i]
