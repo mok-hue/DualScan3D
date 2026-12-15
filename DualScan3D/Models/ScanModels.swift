@@ -78,7 +78,7 @@ struct ScanRecord: Identifiable, Codable, Hashable {
     var faceCount: Int?
     var notes: String?
 }
-
+@MainActor
 struct DeviceCapabilities {
     static var supportsLidarMesh: Bool {
         ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
