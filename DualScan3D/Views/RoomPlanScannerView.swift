@@ -173,7 +173,7 @@ struct RoomPlanScannerView: View {
                 let (folderName, folderURL) = try scansManager.createScanDirectory(prefix: "room")
                 let usdzName = "room_plan.usdz"
                 let usdzURL = folderURL.appendingPathComponent(usdzName)
-                try room.export(to: usdzURL, exportOption: .mesh)
+                try room.export(to: usdzURL, exportOptions: .mesh)
 
                 let summary = "Стены: \(room.walls.count) • Двери: \(room.doors.count) • Окна: \(room.windows.count) • Объекты: \(room.objects.count)"
                 let saved = await scansManager.registerUSDZScan(
