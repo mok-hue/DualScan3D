@@ -1,6 +1,6 @@
 import SwiftUI
 import RoomPlan
-
+import UIKit
 private struct RoomCaptureContainer: UIViewRepresentable {
     @Binding var isScanning: Bool
     var onFinished: (CapturedRoom) -> Void
@@ -44,7 +44,11 @@ private struct RoomCaptureContainer: UIViewRepresentable {
             self.onFinished = onFinished
             self.onError = onError
         }
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
 
+        func encode(with coder: NSCoder) {}
         func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
             if let error {
                 Task { @MainActor in
@@ -169,7 +173,7 @@ struct RoomPlanScannerView: View {
                 let (folderName, folderURL) = try scansManager.createScanDirectory(prefix: "room")
                 let usdzName = "room_plan.usdz"
                 let usdzURL = folderURL.appendingPathComponent(usdzName)
-                try room.export(to: usdzURL, exportOptions: .mesh)
+                try room.export(to: usdzURL, exportOption: .mesh)
 
                 let summary = "Стены: \(room.walls.count) • Двери: \(room.doors.count) • Окна: \(room.windows.count) • Объекты: \(room.objects.count)"
                 let saved = await scansManager.registerUSDZScan(
