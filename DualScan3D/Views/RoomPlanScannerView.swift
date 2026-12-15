@@ -24,7 +24,7 @@ private struct RoomCaptureContainer: UIViewRepresentable {
             uiView.captureSession.stop()
         }
     }
-
+    @objc(DualScan3DRoomCaptureCoordinator)
     final class Coordinator: NSObject, RoomCaptureViewDelegate {
         var didStop = false
         let onProcessed: (CapturedRoom?, Error?) -> Void
