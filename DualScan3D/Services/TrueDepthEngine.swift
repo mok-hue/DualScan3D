@@ -4,7 +4,7 @@ import CoreVideo
 import CoreGraphics
 import UIKit
 import simd
-
+import Combine
 struct TrueDepthCaptureSettings: Sendable {
     var minDepthMeters: Float = 0.14
     var maxDepthMeters: Float = 0.45
