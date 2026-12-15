@@ -1,5 +1,5 @@
 import SwiftUI
-
+import UIKit
 struct ScannerHomeView: View {
     @EnvironmentObject private var scansManager: ScansManager
     @State private var activeMode: ScanMode?
