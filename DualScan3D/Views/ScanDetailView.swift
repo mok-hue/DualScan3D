@@ -1,6 +1,6 @@
 import SwiftUI
 import QuickLook
-
+import UIKit
 struct ScanDetailView: View {
     @EnvironmentObject private var scansManager: ScansManager
     @Environment(\.dismiss) private var dismiss
