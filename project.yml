@@ -19,22 +19,32 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: DualScan3D
+        excludes:
+          - Info.plist
+    info:
+      path: DualScan3D/Info.plist
+      properties:
+        CFBundleDisplayName: DualScan3D
+        NSCameraUsageDescription: "Камера используется для 3D-сканирования объектов и помещений (Object Capture, TrueDepth, LiDAR, RoomPlan)."
+        NSPhotoLibraryAddUsageDescription: "Доступ требуется для сохранения превью и изображений сканов."
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.dualscan3d.app
         PRODUCT_NAME: DualScan3D
-        MARKETING_VERSION: "2.0.0"
-        CURRENT_PROJECT_VERSION: "2"
-        GENERATE_INFOPLIST_FILE: "YES"
+        MARKETING_VERSION: "2.3.0"
+        CURRENT_PROJECT_VERSION: "3"
+        GENERATE_INFOPLIST_FILE: "NO"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
-        INFOPLIST_KEY_CFBundleDisplayName: DualScan3D
-        INFOPLIST_KEY_NSCameraUsageDescription: "Камера используется для 3D-сканирования объектов и помещений (Object Capture, TrueDepth, LiDAR, RoomPlan)."
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "Доступ требуется для сохранения превью и изображений сканов."
-        INFOPLIST_KEY_UIFileSharingEnabled: "YES"
-        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: "YES"
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
-        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait"
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         CODE_SIGN_STYLE: Manual

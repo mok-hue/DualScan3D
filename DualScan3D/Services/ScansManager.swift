@@ -1,5 +1,7 @@
 import Foundation
 import SwiftUI
+import ModelIO
+import simd
 
 @MainActor
 final class ScansManager: ObservableObject {
@@ -104,8 +106,9 @@ final class ScansManager: ObservableObject {
         let folderURL = scansRootURL.appendingPathComponent(folderName, isDirectory: true)
         let usdzURL = folderURL.appendingPathComponent(usdzFileName)
 
+        // Lightweight ModelIO measurement (no texture decode or full SceneKit load -> instant, never stalls!)
         let metrics = await Task.detached(priority: .userInitiated) {
-            MeshExporter.measureModel(at: usdzURL)
+            Self.fastMeasureUSDZ(at: usdzURL)
         }.value
 
         let formatter = DateFormatter()
@@ -117,15 +120,56 @@ final class ScansManager: ObservableObject {
             usdzFileName: usdzFileName,
             rawImagesFolderName: rawImagesFolderName,
             rawImagesCount: rawImagesCount,
-            vertexCount: metrics?.vertices ?? 0,
-            triangleCount: metrics?.triangles ?? 0,
-            dimensions: metrics?.dimensions,
+            vertexCount: metrics.vertices,
+            triangleCount: metrics.triangles,
+            dimensions: metrics.dimensions,
             notes: notes
         )
 
         scans.insert(item, at: 0)
         persistScans()
         return item
+    }
+
+    nonisolated private static func fastMeasureUSDZ(at url: URL) -> (dimensions: ScanDimensions?, vertices: Int, triangles: Int) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return (nil, 0, 0)
+        }
+        let asset = MDLAsset(url: url)
+        let bb = asset.boundingBox
+        let size = bb.maxBounds - bb.minBounds
+        let dim = ScanDimensions(
+            widthMeters: max(0, size.x),
+            heightMeters: max(0, size.y),
+            depthMeters: max(0, size.z)
+        )
+
+        var totalVerts = 0
+        var totalTris = 0
+
+        func traverse(_ obj: MDLObject) {
+            if let mesh = obj as? MDLMesh {
+                totalVerts += mesh.vertexCount
+                if let subs = mesh.submeshes as? [MDLSubmesh] {
+                    for sub in subs {
+                        if sub.geometryType == .triangles {
+                            totalTris += sub.indexCount / 3
+                        } else if sub.geometryType == .quads {
+                            totalTris += (sub.indexCount / 4) * 2
+                        }
+                    }
+                }
+            }
+            for child in obj.children.objects {
+                traverse(child)
+            }
+        }
+
+        for i in 0..<asset.count {
+            traverse(asset.object(at: i))
+        }
+
+        return (dim.isValid ? dim : nil, totalVerts, totalTris)
     }
 
     func ensureExportFile(for item: ScanItem, format: ExportFormat, scale: ExportUnitScale) async throws -> URL {

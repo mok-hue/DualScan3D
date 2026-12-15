@@ -13,6 +13,7 @@ struct ObjectCaptureScannerView: View {
     @State private var checkpointDirURL: URL?
 
     @State private var isReconstructing = false
+    @State private var didSaveSuccessfully = false
     @State private var reconstructionProgress: Double = 0
     @State private var reconstructionStatus = "Подготовка фотограмметрии…"
     @State private var reconstructionTask: Task<Void, Never>?
@@ -54,6 +55,7 @@ struct ObjectCaptureScannerView: View {
             startNewCaptureSession()
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             reconstructionTask?.cancel()
             session?.cancel()
         }
@@ -61,7 +63,12 @@ struct ObjectCaptureScannerView: View {
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
         )) {
-            Button("OK", role: .cancel) {}
+            Button("OK", role: .cancel) {
+                if !didSaveSuccessfully && !isReconstructing {
+                    cleanupCurrentFolderIfUnsaved()
+                    dismiss()
+                }
+            }
         } message: {
             Text(errorMessage ?? "")
         }
@@ -71,13 +78,13 @@ struct ObjectCaptureScannerView: View {
         HStack {
             Button {
                 session.cancel()
-                cleanupCurrentFolder()
+                cleanupCurrentFolderIfUnsaved()
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
                     .font(.headline)
                     .foregroundStyle(.white)
-                    .padding(10)
+                    .frame(width: 40, height: 40)
                     .background(.ultraThinMaterial, in: Circle())
             }
 
@@ -250,7 +257,7 @@ struct ObjectCaptureScannerView: View {
                     .foregroundStyle(.white)
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 Text("3D-реконструкция на iPhone")
                     .font(.title3.bold())
                     .foregroundStyle(.white)
@@ -258,11 +265,14 @@ struct ObjectCaptureScannerView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                Text("Не сворачивайте приложение до завершения")
+                    .font(.caption2)
+                    .foregroundStyle(.cyan.opacity(0.8))
             }
 
             Button(role: .destructive) {
                 reconstructionTask?.cancel()
-                cleanupCurrentFolder()
+                cleanupCurrentFolderIfUnsaved()
                 dismiss()
             } label: {
                 Text("Отменить")
@@ -271,11 +281,13 @@ struct ObjectCaptureScannerView: View {
                     .padding(.vertical, 12)
                     .background(Color.white.opacity(0.1), in: Capsule())
             }
+            .disabled(didSaveSuccessfully)
         }
         .padding(32)
     }
 
     private func startNewCaptureSession() {
+        UIApplication.shared.isIdleTimerDisabled = true
         do {
             let (folderName, folderURL) = try scansManager.createScanDirectory(prefix: "object")
             let imagesDir = folderURL.appendingPathComponent("Images", isDirectory: true)
@@ -315,6 +327,7 @@ struct ObjectCaptureScannerView: View {
     private func beginReconstruction() {
         guard !isReconstructing, let imagesDirURL else { return }
         let shotsCount = session?.numberOfShotsTaken ?? 0
+        // Release capture session first so camera & GPU memory are freed for PhotogrammetrySession
         session = nil
         isReconstructing = true
         reconstructionProgress = 0
@@ -327,34 +340,64 @@ struct ObjectCaptureScannerView: View {
 
         reconstructionTask = Task {
             do {
+                // Give ARKit/ObjectCaptureView a moment to release camera & GPU buffers
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                if Task.isCancelled { return }
+
                 var config = PhotogrammetrySession.Configuration()
                 config.checkpointDirectory = ckpt
                 let pgSession = try PhotogrammetrySession(input: imagesDirURL, configuration: config)
                 try pgSession.process(requests: [.modelFile(url: outputUSDZ, detail: .reduced)])
 
-                for try await output in pgSession.outputs {
+                var producedModelURL: URL? = nil
+
+                outputLoop: for try await output in pgSession.outputs {
                     if Task.isCancelled {
                         pgSession.cancel()
                         return
                     }
                     switch output {
                     case .requestProgress(_, fractionComplete: let frac):
-                        reconstructionProgress = max(0, min(1, frac))
-                        if frac < 0.35 {
+                        let clamped = max(0, min(1, frac))
+                        reconstructionProgress = clamped
+                        if clamped < 0.35 {
                             reconstructionStatus = "Выравнивание камер и облака точек…"
-                        } else if frac < 0.75 {
+                        } else if clamped < 0.75 {
                             reconstructionStatus = "Построение 3D-сетки…"
+                        } else if clamped < 0.99 {
+                            reconstructionStatus = "Запекание текстур…"
                         } else {
-                            reconstructionStatus = "Запекание текстур и сохранение USDZ…"
+                            reconstructionStatus = "Финальная упаковка USDZ (может занять до 1 мин)…"
+                        }
+                    case .requestComplete(_, let result):
+                        if case .modelFile(let url) = result {
+                            producedModelURL = url
                         }
                     case .requestError(_, let err):
                         throw err
+                    case .processingCancelled:
+                        throw CancellationError()
                     case .processingComplete:
-                        break
+                        break outputLoop
                     default:
                         break
                     }
                 }
+
+                // Strictly verify that the USDZ file actually exists and is non-empty!
+                let finalURL = producedModelURL ?? outputUSDZ
+                let fileAttrs = try? FileManager.default.attributesOfItem(atPath: finalURL.path)
+                let fileSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+                guard FileManager.default.fileExists(atPath: finalURL.path), fileSize > 0 else {
+                    throw NSError(
+                        domain: "DualScan3D.ObjectCapture",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Движок Apple завершил работу, но не смог собрать 3D-файл (слишком мало чётких совпадений или нехватка памяти). Попробуйте сделать больше плавных кадров вокруг объекта при хорошем свете."]
+                    )
+                }
+
+                reconstructionProgress = 1.0
+                reconstructionStatus = "Сохранение в библиотеку…"
 
                 // Clean up temporary checkpoints; optionally keep raw Images/ for PC photogrammetry
                 if let ckpt {
@@ -364,7 +407,10 @@ struct ObjectCaptureScannerView: View {
                 let rawImagesFilesCount: Int
                 if keepRaw {
                     let contents = (try? FileManager.default.contentsOfDirectory(atPath: imagesDirURL.path)) ?? []
-                    rawImagesFilesCount = contents.filter { $0.lowercased().hasSuffix(".heic") || $0.lowercased().hasSuffix(".jpg") }.count
+                    rawImagesFilesCount = contents.filter {
+                        let low = $0.lowercased()
+                        return low.hasSuffix(".heic") || low.hasSuffix(".jpg") || low.hasSuffix(".jpeg")
+                    }.count
                 } else {
                     try? FileManager.default.removeItem(at: imagesDirURL)
                     rawImagesFilesCount = 0
@@ -372,7 +418,7 @@ struct ObjectCaptureScannerView: View {
 
                 let saved = await scansManager.registerUSDZScan(
                     folderName: scanFolderName,
-                    usdzFileName: "object_scan.usdz",
+                    usdzFileName: finalURL.lastPathComponent,
                     mode: .objectCapture,
                     defaultNamePrefix: "Объект",
                     rawImagesFolderName: keepRaw ? "Images" : nil,
@@ -380,20 +426,28 @@ struct ObjectCaptureScannerView: View {
                     notes: keepRaw ? "Object Capture (\(shotsCount) кадров, исходники для ПК сохранены)" : "Object Capture (\(shotsCount) кадров)"
                 )
 
+                didSaveSuccessfully = true
+                UIApplication.shared.isIdleTimerDisabled = false
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                onSaved(saved)
+
+                // Dismiss fullScreenCover FIRST, then navigate to the saved scan cleanly
                 dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    onSaved(saved)
+                }
             } catch {
+                UIApplication.shared.isIdleTimerDisabled = false
                 if !Task.isCancelled {
                     isReconstructing = false
+                    cleanupCurrentFolderIfUnsaved()
                     errorMessage = "Ошибка реконструкции: \(error.localizedDescription)"
                 }
             }
         }
     }
 
-    private func cleanupCurrentFolder() {
-        guard !scanFolderName.isEmpty else { return }
+    private func cleanupCurrentFolderIfUnsaved() {
+        guard !didSaveSuccessfully, !scanFolderName.isEmpty else { return }
         let url = scansManager.scansRootURL.appendingPathComponent(scanFolderName, isDirectory: true)
         try? FileManager.default.removeItem(at: url)
     }
