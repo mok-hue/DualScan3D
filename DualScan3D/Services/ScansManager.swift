@@ -131,7 +131,7 @@ final class ScansManager: ObservableObject {
     func ensureExportFile(for item: ScanItem, format: ExportFormat, scale: ExportUnitScale) async throws -> URL {
         let dir = folderURL(for: item)
 
-        // USDZ is always native and unscaled (meters)
+        // 1. USDZ is always native meters (contains embedded photo texture or baked LiDAR color atlas)
         if format == .usdz {
             if let existing = fileURL(for: item, fileName: item.usdzFileName) {
                 return existing
@@ -150,6 +150,17 @@ final class ScansManager: ObservableObject {
             return target
         }
 
+        // 2. Reuse native pre-exported files when scale matches (keeps full vertex colors & photo MTL)
+        if format == .stl && scale == .millimeters, let existingSTL = fileURL(for: item, fileName: item.stlFileName) {
+            return existingSTL
+        }
+        if format == .ply && scale == .meters, let existingPLY = fileURL(for: item, fileName: item.plyFileName) {
+            return existingPLY
+        }
+        if format == .obj && scale == .meters, let existingOBJ = fileURL(for: item, fileName: item.objFileName) {
+            return existingOBJ
+        }
+
         let cleanBase = sanitizeFilename(item.name)
         let targetName = "\(cleanBase)_\(scale.shortLabel).\(format.fileExtension)"
         let targetURL = dir.appendingPathComponent(targetName)
@@ -158,9 +169,9 @@ final class ScansManager: ObservableObject {
             return targetURL
         }
 
-        // Prefer existing native USDZ/OBJ as mesh source
-        guard let sourceURL = fileURL(for: item, fileName: item.objFileName)
-                ?? fileURL(for: item, fileName: item.usdzFileName)
+        // Prefer USDZ (contains embedded texture/UVs) or OBJ as source
+        guard let sourceURL = fileURL(for: item, fileName: item.usdzFileName)
+                ?? fileURL(for: item, fileName: item.objFileName)
                 ?? fileURL(for: item, fileName: item.stlFileName) else {
             throw MeshExporterError.modelLoadFailed
         }
@@ -239,7 +250,6 @@ final class ScansManager: ObservableObject {
         let mapped = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
         let result = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
         if result.isEmpty { return "scan_model" }
-        // Prefix with letter if starts with digit (USDZ safety)
         if let first = result.first, first.isNumber {
             return "scan_\(result)"
         }

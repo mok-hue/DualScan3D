@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct TrueDepthScannerView: View {
     @EnvironmentObject private var scansManager: ScansManager
@@ -12,24 +13,30 @@ struct TrueDepthScannerView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
-
-            // Live Depth Heatmap + Camera Preview
-            if let img = vm.previewImage {
-                Image(uiImage: img)
-                    .resizable()
-                    .scaledToFill()
-                    .ignoresSafeArea()
-            } else {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .tint(.mint)
-                        .scaleEffect(1.3)
-                    Text("Инициализация TrueDepth…")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+            // Strictly screen-bounded camera layer so scaledToFill never pushes HUD off-screen
+            GeometryReader { geo in
+                ZStack {
+                    Color.black
+                    if let img = vm.previewImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                    } else {
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .tint(.mint)
+                                .scaleEffect(1.3)
+                            Text("Инициализация TrueDepth…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
             }
+            .ignoresSafeArea()
 
             // Center Crosshair + Laser Rangefinder
             if vm.countdownRemaining == 0 && !vm.isCapturing && !vm.isProcessing {
@@ -89,16 +96,18 @@ struct TrueDepthScannerView: View {
                                     .font(.headline.monospacedDigit())
                                     .foregroundStyle(.white)
                             }
-                            Text("Усреднение 20 кадров глубины…")
+                            Text("Усреднение 20 кадров + фототекстура…")
                                 .font(.headline)
                                 .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
                         } else {
                             ProgressView()
                                 .tint(.mint)
                                 .scaleEffect(1.5)
-                            Text(isSaving ? "Экспорт USDZ / STL / OBJ / PLY…" : "Построение точной 3D-сетки…")
+                            Text(isSaving ? "Запекание текстуры в USDZ / OBJ / STL / PLY…" : "Построение точной 3D-сетки…")
                                 .font(.headline)
                                 .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
                         }
                     }
                     .padding(28)
@@ -106,13 +115,16 @@ struct TrueDepthScannerView: View {
                 }
             }
 
-            // Top & Bottom HUD
-            VStack {
+            // Top & Bottom HUD — safely constrained inside iPhone safe area
+            VStack(spacing: 0) {
                 topBar
                 Spacer()
                 bottomControls
             }
-            .padding()
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear { vm.startCamera() }
         .onDisappear { vm.stopCamera() }
@@ -132,33 +144,37 @@ struct TrueDepthScannerView: View {
     }
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 10) {
             Button {
+                vm.cancelActiveScan()
                 vm.stopCamera()
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
                     .font(.headline)
                     .foregroundStyle(.white)
-                    .padding(10)
+                    .frame(width: 40, height: 40)
                     .background(.ultraThinMaterial, in: Circle())
             }
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(vm.validPixelPercent > 5 ? Color.mint : Color.orange)
                     .frame(width: 8, height: 8)
-                Text("\(vm.resolutionText) • Зона \(vm.validPixelPercent)%")
+                Text("\(vm.resolutionText) • \(vm.validPixelPercent)%")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(.ultraThinMaterial, in: Capsule())
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 showSettingsSheet = true
@@ -166,14 +182,15 @@ struct TrueDepthScannerView: View {
                 Image(systemName: "slider.horizontal.3")
                     .font(.headline)
                     .foregroundStyle(.white)
-                    .padding(10)
+                    .frame(width: 40, height: 40)
                     .background(.ultraThinMaterial, in: Circle())
             }
+            .layoutPriority(1)
         }
     }
 
     private var bottomControls: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
             // Quick Mode Pills
             HStack(spacing: 8) {
                 quickTogglePill(
@@ -198,16 +215,18 @@ struct TrueDepthScannerView: View {
             // Distance Clipping Sliders
             VStack(spacing: 8) {
                 HStack {
-                    Text("Зона захвата:")
+                    Text("Глубина сканирования (отсечение фона):")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(vm.minDepthCM)) – \(Int(vm.maxDepthCM)) см")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 6)
+                    Text("\(Int(vm.minDepthCM))–\(Int(vm.maxDepthCM)) см")
                         .font(.caption.bold().monospacedDigit())
                         .foregroundStyle(.mint)
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Text("От")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -219,9 +238,13 @@ struct TrueDepthScannerView: View {
                                 vm.maxDepthCM = min(100, newVal + 6)
                             }
                         }
+                    Text("\(Int(vm.minDepthCM)) см")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Text("До")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -233,6 +256,10 @@ struct TrueDepthScannerView: View {
                                 vm.minDepthCM = max(10, newVal - 6)
                             }
                         }
+                    Text("\(Int(vm.maxDepthCM)) см")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 40, alignment: .trailing)
                 }
             }
             .padding(12)
@@ -251,7 +278,7 @@ struct TrueDepthScannerView: View {
                 HStack(spacing: 10) {
                     Image(systemName: (vm.countdownRemaining > 0 || vm.isCapturing) ? "stop.fill" : "viewfinder.circle.fill")
                         .font(.title3)
-                    Text((vm.countdownRemaining > 0 || vm.isCapturing) ? "Отмена" : "Сканировать (20 кадров)")
+                    Text((vm.countdownRemaining > 0 || vm.isCapturing) ? "Отмена" : "Сканировать с текстурой")
                         .font(.headline)
                 }
                 .frame(maxWidth: .infinity)
@@ -266,14 +293,17 @@ struct TrueDepthScannerView: View {
 
     private func quickTogglePill(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.caption)
+                    .font(.caption2)
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 8)
             .background(active ? Color.mint.opacity(0.25) : Color.black.opacity(0.45), in: Capsule())
             .overlay(Capsule().stroke(active ? Color.mint : Color.white.opacity(0.2), lineWidth: 1))
             .foregroundStyle(active ? Color.mint : .white)
@@ -299,8 +329,8 @@ struct TrueDepthScannerView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Совет по точности") {
-                    Text("Оптимальная дистанция для ИК-проектора TrueDepth — 18–35 см. Настройте ползунки «От / До» так, чтобы цветной подсветкой был выделен только ваш объект без фона.")
+                Section("Совет по точности и текстуре") {
+                    Text("Оптимальная дистанция для ИК-проектора TrueDepth — 18–35 см. Хорошее равномерное освещение сделает фототекстуру чёткой и без теней.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -321,8 +351,8 @@ struct TrueDepthScannerView: View {
             defer { isSaving = false }
             do {
                 let note = vm.solidBaseMode
-                    ? "TrueDepth (20 кадров, твёрдое тело +4 мм, зона \(Int(vm.minDepthCM))–\(Int(vm.maxDepthCM)) см)"
-                    : "TrueDepth (20 кадров, поверхность, зона \(Int(vm.minDepthCM))–\(Int(vm.maxDepthCM)) см)"
+                    ? "TrueDepth (20 кадров + HD-текстура, твёрдое тело +4 мм, зона \(Int(vm.minDepthCM))–\(Int(vm.maxDepthCM)) см)"
+                    : "TrueDepth (20 кадров + HD-текстура, поверхность, зона \(Int(vm.minDepthCM))–\(Int(vm.maxDepthCM)) см)"
                 let item = try await scansManager.saveMeshScan(
                     mesh: mesh,
                     mode: .trueDepth,

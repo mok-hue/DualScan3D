@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import SceneKit
 import ModelIO
 import SceneKit.ModelIO
@@ -69,18 +70,18 @@ struct InteractiveSceneView: UIViewRepresentable {
         scene.rootNode.addChildNode(pivotContainer)
         coordinator.spinNode = pivotContainer
 
-        // Studio 3-point lighting
+        // Balanced 360-degree studio lighting for textured & vertex-colored models
         let ambientNode = SCNNode()
         ambientNode.light = SCNLight()
         ambientNode.light?.type = .ambient
-        ambientNode.light?.intensity = 550
-        ambientNode.light?.color = UIColor(white: 0.9, alpha: 1.0)
+        ambientNode.light?.intensity = 720
+        ambientNode.light?.color = UIColor(white: 0.96, alpha: 1.0)
         scene.rootNode.addChildNode(ambientNode)
 
         let keyLight = SCNNode()
         keyLight.light = SCNLight()
         keyLight.light?.type = .directional
-        keyLight.light?.intensity = 950
+        keyLight.light?.intensity = 820
         keyLight.light?.color = UIColor.white
         keyLight.eulerAngles = SCNVector3(-Float.pi / 4, Float.pi / 4, 0)
         scene.rootNode.addChildNode(keyLight)
@@ -88,10 +89,18 @@ struct InteractiveSceneView: UIViewRepresentable {
         let fillLight = SCNNode()
         fillLight.light = SCNLight()
         fillLight.light?.type = .directional
-        fillLight.light?.intensity = 450
-        fillLight.light?.color = UIColor(red: 0.72, green: 0.88, blue: 1.0, alpha: 1.0)
+        fillLight.light?.intensity = 480
+        fillLight.light?.color = UIColor(red: 0.85, green: 0.93, blue: 1.0, alpha: 1.0)
         fillLight.eulerAngles = SCNVector3(Float.pi / 6, -Float.pi * 0.75, 0)
         scene.rootNode.addChildNode(fillLight)
+
+        let backRimLight = SCNNode()
+        backRimLight.light = SCNLight()
+        backRimLight.light?.type = .directional
+        backRimLight.light?.intensity = 380
+        backRimLight.light?.color = UIColor(white: 0.95, alpha: 1.0)
+        backRimLight.eulerAngles = SCNVector3(-Float.pi / 6, Float.pi, 0)
+        scene.rootNode.addChildNode(backRimLight)
 
         // Auto-fitted camera
         let cameraNode = SCNNode()

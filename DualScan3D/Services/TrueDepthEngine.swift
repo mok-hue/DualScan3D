@@ -1,10 +1,11 @@
 import Foundation
+import Combine
 import AVFoundation
 import CoreVideo
 import CoreGraphics
 import UIKit
 import simd
-import Combine
+
 struct TrueDepthCaptureSettings: Sendable {
     var minDepthMeters: Float = 0.14
     var maxDepthMeters: Float = 0.45
@@ -24,6 +25,7 @@ struct TrueDepthAccumulatedFrame: Sendable {
     let colorSumG: [Float]
     let colorSumB: [Float]
     let colorCount: [Int]
+    let photoTexturePNG: Data? // Crisp full-res RGB photo frame aligned with depth pixels
     let fx: Float
     let fy: Float
     let cx: Float
@@ -94,7 +96,7 @@ enum TrueDepthMeshBuilder {
             }
         }
 
-        // 3. Back-project grid vertices with stride
+        // 3. Back-project grid vertices + exact pixel-aligned UV coordinates
         let step = max(1, acc.settings.strideStep)
         let gw = (w + step - 1) / step
         let gh = (h + step - 1) / step
@@ -102,13 +104,20 @@ enum TrueDepthMeshBuilder {
         var gridToVert = [Int32](repeating: -1, count: gw * gh)
         var vertices: [SIMD3<Float>] = []
         var colors: [SIMD3<Float>] = []
+        var texCoords: [SIMD2<Float>] = []
         var depths: [Float] = []
-        vertices.reserveCapacity((gw * gh) / 2)
-        colors.reserveCapacity((gw * gh) / 2)
-        depths.reserveCapacity((gw * gh) / 2)
+        let est = (gw * gh) / 2
+        vertices.reserveCapacity(est)
+        colors.reserveCapacity(est)
+        texCoords.reserveCapacity(est)
+        depths.reserveCapacity(est)
+
+        let invW = 1.0 / Float(w)
+        let invH = 1.0 / Float(h)
 
         for gy in 0..<gh {
             let v = min(h - 1, gy * step)
+            let vUV = (Float(v) + 0.5) * invH
             for gx in 0..<gw {
                 let u = min(w - 1, gx * step)
                 let idx = v * w + u
@@ -121,10 +130,12 @@ enum TrueDepthMeshBuilder {
 
                 // Right-handed portrait SceneKit/USDZ orientation (det = +1, non-mirrored real geometry)
                 let pos = SIMD3<Float>(-yCV, -xCV, -z)
+                let uUV = (Float(u) + 0.5) * invW
 
                 gridToVert[gy * gw + gx] = Int32(vertices.count)
                 vertices.append(pos)
                 colors.append(cleanColor[idx])
+                texCoords.append(SIMD2<Float>(uUV, vUV))
                 depths.append(z)
             }
         }
@@ -176,12 +187,13 @@ enum TrueDepthMeshBuilder {
             for v in vertices { minZ = min(minZ, v.z) }
             let backZ = minZ - 0.004 // 4 mm solid base wall
 
-            // Duplicate front vertices onto back plane
+            // Duplicate front vertices onto back plane (keep edge UV so side walls seamlessly blend rim color)
             let backColor = SIMD3<Float>(0.55, 0.58, 0.64)
             for i in 0..<frontVertCount {
                 let fv = vertices[i]
                 vertices.append(SIMD3<Float>(fv.x, fv.y, backZ))
                 colors.append(backColor)
+                texCoords.append(texCoords[i])
             }
 
             // Track directed edges to find open silhouette boundary
@@ -230,7 +242,14 @@ enum TrueDepthMeshBuilder {
             }
         }
 
-        var mesh = RawMeshData(vertices: vertices, normals: [], colors: colors, indices: indices)
+        var mesh = RawMeshData(
+            vertices: vertices,
+            normals: [],
+            colors: colors,
+            texCoords: acc.photoTexturePNG != nil ? texCoords : nil,
+            texturePNGData: acc.photoTexturePNG,
+            indices: indices
+        )
         mesh.centerAtOrigin()
         mesh.computeSmoothNormalsIfNeeded(force: true)
         return mesh
@@ -256,6 +275,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
     private var colorSumG: [Float] = []
     private var colorSumB: [Float] = []
     private var colorCount: [Int] = []
+    private var capturedPhotoPNG: Data?
     private var lastFX: Float = 520
     private var lastFY: Float = 520
     private var lastCX: Float = 320
@@ -297,6 +317,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         colorSumG = []
         colorSumB = []
         colorCount = []
+        capturedPhotoPNG = nil
         depthW = 0
         depthH = 0
         lock.unlock()
@@ -307,7 +328,54 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         isCapturingBurst = false
         capturedFrameCount = 0
         depthSamples = []
+        capturedPhotoPNG = nil
         lock.unlock()
+    }
+
+    private func encodeCrispPhotoTexturePNG(from videoBase: UnsafeMutableRawPointer, width: Int, height: Int, bytesPerRow: Int) -> Data? {
+        // Cap texture width at 1280 for sharp quality + fast USDZ export
+        let scale = max(1, (width + 1279) / 1280)
+        let tw = width / scale
+        let th = height / scale
+        guard tw > 0, th > 0 else { return nil }
+
+        var rgba = [UInt8](repeating: 255, count: tw * th * 4)
+        let srcPtr = videoBase.assumingMemoryBound(to: UInt8.self)
+
+        for ty in 0..<th {
+            let sy = ty * scale
+            let sRow = srcPtr.advanced(by: sy * bytesPerRow)
+            let dRow = ty * tw * 4
+            for tx in 0..<tw {
+                let sx = tx * scale
+                let sOff = sx * 4
+                let dOff = dRow + tx * 4
+                rgba[dOff]     = sRow[sOff + 2] // R
+                rgba[dOff + 1] = sRow[sOff + 1] // G
+                rgba[dOff + 2] = sRow[sOff]     // B
+                rgba[dOff + 3] = 255
+            }
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let uiImage: UIImage? = rgba.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: UnsafeMutableRawPointer(mutating: ptr),
+                    width: tw,
+                    height: th,
+                    bitsPerComponent: 8,
+                    bytesPerRow: tw * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo.rawValue
+                  ),
+                  let cgImg = ctx.makeImage() else {
+                return nil
+            }
+            return UIImage(cgImage: cgImg)
+        }
+        return uiImage?.pngData()
     }
 
     private func configureAndRun() {
@@ -476,6 +544,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         if capturing {
             var completedPayload: TrueDepthAccumulatedFrame?
             var progressVal: Double = 0
+            let target = max(5, curSettings.sampleFrameCount)
 
             lock.lock()
             if isCapturingBurst {
@@ -487,10 +556,21 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                     colorSumG = Array(repeating: 0, count: w * h)
                     colorSumB = Array(repeating: 0, count: w * h)
                     colorCount = Array(repeating: 0, count: w * h)
+                    capturedPhotoPNG = nil
                     capturedFrameCount = 0
                 }
 
                 lastFX = fx; lastFY = fy; lastCX = cx; lastCY = cy
+
+                // Capture crisp full-res RGB texture from the middle frame of the burst
+                if capturedPhotoPNG == nil && capturedFrameCount == target / 2 {
+                    capturedPhotoPNG = encodeCrispPhotoTexturePNG(
+                        from: videoBase,
+                        width: vw,
+                        height: vh,
+                        bytesPerRow: videoBytesPerRow
+                    )
+                }
 
                 let vPtrBase = videoBase.assumingMemoryBound(to: UInt8.self)
                 for y in 0..<h {
@@ -513,10 +593,17 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                 }
 
                 capturedFrameCount += 1
-                let target = max(5, curSettings.sampleFrameCount)
                 progressVal = min(1.0, Double(capturedFrameCount) / Double(target))
 
                 if capturedFrameCount >= target {
+                    if capturedPhotoPNG == nil {
+                        capturedPhotoPNG = encodeCrispPhotoTexturePNG(
+                            from: videoBase,
+                            width: vw,
+                            height: vh,
+                            bytesPerRow: videoBytesPerRow
+                        )
+                    }
                     isCapturingBurst = false
                     completedPayload = TrueDepthAccumulatedFrame(
                         width: w,
@@ -526,6 +613,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                         colorSumG: colorSumG,
                         colorSumB: colorSumB,
                         colorCount: colorCount,
+                        photoTexturePNG: capturedPhotoPNG,
                         fx: lastFX,
                         fy: lastFY,
                         cx: lastCX,
@@ -533,6 +621,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                         settings: curSettings
                     )
                     depthSamples = []
+                    capturedPhotoPNG = nil
                 }
             }
             lock.unlock()
@@ -593,7 +682,6 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                     validCount += 1
                     if curSettings.showHeatmap {
                         let t = min(1.0, max(0.0, (z - minZ) / (maxZ - minZ)))
-                        // Vibrant cyan (near) -> emerald (mid) -> warm amber (far)
                         let hr: Float
                         let hg: Float
                         let hb: Float
@@ -617,7 +705,6 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
                         rgba[outIdx + 2] = UInt8(vb)
                     }
                 } else {
-                    // Dim outside scanning depth zone
                     rgba[outIdx]     = UInt8(vr * 0.28)
                     rgba[outIdx + 1] = UInt8(vg * 0.28)
                     rgba[outIdx + 2] = UInt8(vb * 0.28)
@@ -644,9 +731,8 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         }
 
         if let cgImage {
-            // Front camera portrait selfie preview orientation
             let uiImage = UIImage(cgImage: cgImage, scale: 1.0, orientation: .leftMirrored)
-            onPreviewUpdate?(uiImage, centerMM, validPercent, "\(w)×\(h) Depth")
+            onPreviewUpdate?(uiImage, centerMM, validPercent, "\(w)×\(h)")
         }
     }
 }
