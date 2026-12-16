@@ -15,7 +15,7 @@ enum LidarTextureMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .hdTexture: return "HD Фото"
+        case .hdTexture: return "4K / HD Фото"
         case .vertexColor: return "Цвет вершин"
         case .none: return "Без цвета"
         }
@@ -39,13 +39,14 @@ struct LidarColorKeyframe: Sendable {
     let cy: Float
     let imageWidth: Float
     let imageHeight: Float
+    let sharpnessScore: Float
 
-    // HD compressed JPEG photo (e.g. 960x720, ~70-110 KB) for UV-atlas baking
+    // High-res JPEG photo (up to 1920px wide from 4K ARKit stream)
     let hdWidth: Int
     let hdHeight: Int
     let hdJPEGData: Data?
 
-    // Compact RGB8 thumbnail (160x120) for fast vertex-color sampling & PLY colors
+    // Compact RGB8 thumbnail (160x120) for seam gain estimation & PLY vertex colors
     let rgbWidth: Int
     let rgbHeight: Int
     let rgbData: [UInt8]
@@ -65,15 +66,16 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
     private var lastCameraPos: SIMD3<Float>?
     private var lastCameraForward: SIMD3<Float>?
 
-    // For motion-blur rejection between consecutive ARFrames
+    // Motion & sharpness tracking between consecutive frames
     private var prevFrameTime: CFTimeInterval = 0
     private var prevFramePos: SIMD3<Float>?
     private var prevFrameForward: SIMD3<Float>?
+    private var rollingSharpnessPeak: Float = 0
 
-    private let maxKeyframes = 64
-    private let minIntervalSeconds: CFTimeInterval = 0.40
-    private let minMoveMeters: Float = 0.18
-    private let minAngleCos: Float = 0.955 // ~17 degrees
+    private let maxKeyframes = 48
+    private let minIntervalSeconds: CFTimeInterval = 0.42
+    private let minMoveMeters: Float = 0.20
+    private let minAngleCos: Float = 0.95 // ~18 degrees
 
     var count: Int {
         lock.lock()
@@ -90,6 +92,7 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
         prevFrameTime = 0
         prevFramePos = nil
         prevFrameForward = nil
+        rollingSharpnessPeak = 0
         lock.unlock()
     }
 
@@ -99,7 +102,7 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
         return keyframes
     }
 
-    /// Call from ARSessionDelegate. Never retains ARFrame or CVPixelBuffer.
+    /// Call from ARSessionDelegate. Extracts compact copies and never retains ARFrame / CVPixelBuffer.
     @discardableResult
     func considerFrame(_ frame: ARFrame, captureHD: Bool = true) -> Int {
         guard case .normal = frame.camera.trackingState else {
@@ -112,16 +115,16 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
         let camForward = simd_normalize(SIMD3<Float>(-camTransform.columns.2.x, -camTransform.columns.2.y, -camTransform.columns.2.z))
 
         lock.lock()
-        // Measure instantaneous hand motion to skip motion-blurred HD frames
-        var isSharpEnough = true
+        // 1. Hand motion check (skip fast swings that cause motion blur)
+        var steadyMotion = true
         if prevFrameTime > 0, let pPos = prevFramePos, let pFwd = prevFrameForward {
             let dt = Float(now - prevFrameTime)
             if dt > 0.005 && dt < 0.5 {
                 let linearSpeed = simd_distance(camPos, pPos) / dt
                 let dotClamped = max(-1.0 as Float, min(1.0 as Float, simd_dot(camForward, pFwd)))
                 let angularSpeed = acos(dotClamped) / dt
-                if linearSpeed > 0.85 || angularSpeed > 1.15 {
-                    isSharpEnough = false
+                if linearSpeed > 0.72 || angularSpeed > 0.95 {
+                    steadyMotion = false
                 }
             }
         }
@@ -131,32 +134,47 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
 
         let isFirst = keyframes.isEmpty
         let elapsed = now - lastCaptureTime
-        var shouldCapture = isFirst
+        var wantCheck = isFirst
         if !isFirst && elapsed >= minIntervalSeconds {
             if let prevPos = lastCameraPos, let prevFwd = lastCameraForward {
                 let moved = simd_distance(camPos, prevPos) >= minMoveMeters
                 let rotated = simd_dot(camForward, prevFwd) < minAngleCos
                 if moved || rotated {
-                    // Reject fast swings unless >1.5s passed without any capture
-                    shouldCapture = isSharpEnough || elapsed > 1.5
+                    wantCheck = steadyMotion || elapsed > 1.6
                 }
             } else {
-                shouldCapture = isSharpEnough
+                wantCheck = steadyMotion
             }
         }
-        if shouldCapture {
-            lastCaptureTime = now
-            lastCameraPos = camPos
-            lastCameraForward = camForward
-        }
         let currentCount = keyframes.count
+        let peakSharp = rollingSharpnessPeak
         lock.unlock()
 
-        guard shouldCapture else { return currentCount }
+        guard wantCheck else { return currentCount }
+
+        // 2. Laplacian focus sharpness check on the Y luma plane before doing any JPEG work
+        let sharpness = computeLumaSharpness(frame.capturedImage)
+        if !isFirst && elapsed < 1.8 && peakSharp > 12.0 && sharpness < peakSharp * 0.32 {
+            // Skip visibly out-of-focus frame unless we waited long (e.g. blank wall)
+            return currentCount
+        }
+
+        lock.lock()
+        lastCaptureTime = now
+        lastCameraPos = camPos
+        lastCameraForward = camForward
+        rollingSharpnessPeak = max(rollingSharpnessPeak * 0.94, sharpness)
+        lock.unlock()
 
         var extracted: LidarColorKeyframe?
         autoreleasepool {
-            extracted = extractKeyframe(from: frame, camTransform: camTransform, camPos: camPos, captureHD: captureHD)
+            extracted = extractKeyframe(
+                from: frame,
+                camTransform: camTransform,
+                camPos: camPos,
+                sharpness: sharpness,
+                captureHD: captureHD
+            )
         }
         guard let kf = extracted else {
             return currentCount
@@ -164,11 +182,17 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
 
         lock.lock()
         if keyframes.count >= maxKeyframes {
-            // Keep balanced trajectory coverage by thinning older frames
+            // Keep sharpest / evenly spaced trajectory frames
             var thinned: [LidarColorKeyframe] = []
             thinned.reserveCapacity(maxKeyframes / 2 + 2)
             for idx in stride(from: 0, to: keyframes.count, by: 2) {
-                thinned.append(keyframes[idx])
+                if idx + 1 < keyframes.count {
+                    let a = keyframes[idx]
+                    let b = keyframes[idx + 1]
+                    thinned.append(a.sharpnessScore >= b.sharpnessScore ? a : b)
+                } else {
+                    thinned.append(keyframes[idx])
+                }
             }
             keyframes = thinned
         }
@@ -179,10 +203,60 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
         return updatedCount
     }
 
+    /// Fast 4-neighbor Laplacian sharpness metric sampled directly on Y luma plane (~0.2 ms).
+    private func computeLumaSharpness(_ pixelBuffer: CVPixelBuffer) -> Float {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return 10.0 }
+        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        guard w > 32, h > 32 else { return 10.0 }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return 10.0 }
+
+        let strideBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let ptr = yBase.assumingMemoryBound(to: UInt8.self)
+
+        // Central 60% crop on a ~64x48 sampling grid with 2-pixel step to gauge true optical focus
+        let xStart = w / 5
+        let xEnd = (w * 4) / 5
+        let yStart = h / 5
+        let yEnd = (h * 4) / 5
+        let stepX = max(2, (xEnd - xStart) / 64)
+        let stepY = max(2, (yEnd - yStart) / 48)
+        let d = max(1, w / 960) // scale Laplacian kernel spacing for 4K vs 1080p
+
+        var sumAbs: Double = 0
+        var samples = 0
+
+        var y = yStart
+        while y < yEnd {
+            let rowC = ptr.advanced(by: y * strideBytes)
+            let rowU = ptr.advanced(by: max(0, y - d) * strideBytes)
+            let rowD = ptr.advanced(by: min(h - 1, y + d) * strideBytes)
+            var x = xStart
+            while x < xEnd {
+                let c = Int(rowC[x])
+                let l = Int(rowC[max(0, x - d)])
+                let r = Int(rowC[min(w - 1, x + d)])
+                let u = Int(rowU[x])
+                let dn = Int(rowD[x])
+                let lap = abs(4 * c - l - r - u - dn)
+                sumAbs += Double(lap)
+                samples += 1
+                x += stepX
+            }
+            y += stepY
+        }
+
+        return samples > 0 ? Float(sumAbs / Double(samples)) : 10.0
+    }
+
     private func extractKeyframe(
         from frame: ARFrame,
         camTransform: simd_float4x4,
         camPos: SIMD3<Float>,
+        sharpness: Float,
         captureHD: Bool
     ) -> LidarColorKeyframe? {
         let pixelBuffer = frame.capturedImage
@@ -192,22 +266,24 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
             return nil
         }
 
-        // 1. Hardware-accelerated HD JPEG capture (960x720) for sharp UV-atlas texturing
-        let hdW = min(960, srcW)
+        // 1. Hardware-accelerated Full HD / 1920px JPEG capture (from 4K or 1920x1440 ARKit stream)
+        let hdW = min(1920, srcW)
         let hdH = max(1, (srcH * hdW) / srcW)
         var jpegData: Data? = nil
         if captureHD {
             let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
             let sx = CGFloat(hdW) / ciImage.extent.width
             let sy = CGFloat(hdH) / ciImage.extent.height
-            let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            let scaled = (hdW == srcW && hdH == srcH)
+                ? ciImage
+                : ciImage.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             let cropRect = CGRect(x: 0, y: 0, width: hdW, height: hdH)
             if let cgImg = ciContext.createCGImage(scaled, from: cropRect) {
-                jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.84)
+                jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.87)
             }
         }
 
-        // 2. Fast 160x120 RGB thumbnail for vertex color & PLY sampling
+        // 2. Fast 160x120 RGB thumbnail for seam gain compensation & vertex-color fallback
         let thumbW = 160
         let thumbH = max(1, (srcH * thumbW) / srcW)
         var rgb = [UInt8](repeating: 0, count: thumbW * thumbH * 3)
@@ -306,6 +382,7 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
             cy: K.columns.2.y,
             imageWidth: Float(res.width),
             imageHeight: Float(res.height),
+            sharpnessScore: sharpness,
             hdWidth: hdW,
             hdHeight: hdH,
             hdJPEGData: jpegData,
@@ -319,21 +396,20 @@ final class LidarColorFrameRecorder: @unchecked Sendable {
     }
 }
 
-// MARK: - HD Photo-Texture UV-Atlas Baker (Sharp real photos mapped onto LiDAR triangles!)
+// MARK: - v2.5 Multi-Material Ultra-Sharp Photo Texture Baker
 enum LidarTextureBaker {
     struct BakeResult: Sendable {
         let mesh: RawMeshData
-        let usedKeyframeCount: Int
-        let atlasWidth: Int
-        let atlasHeight: Int
+        let materialCount: Int
+        let maxTextureDim: Int
     }
 
-    /// Builds a sharp UV-mapped mesh with an embedded HD JPEG texture atlas.
-    /// Must be called on WORLD-SPACE `mesh` BEFORE `centerAtOrigin()`.
-    static func bakeHDTextureAtlas(
+    /// Builds a Multi-Material UV-cropped, exposure-balanced, sharpened HD textured mesh.
+    /// Must be called on WORLD-SPACE `worldMesh` BEFORE `centerAtOrigin()`.
+    static func bakeMultiMaterialHDTextures(
         from worldMesh: RawMeshData,
         keyframes allKeyframes: [LidarColorKeyframe],
-        maxAtlasKeyframes: Int = 25
+        maxMaterials: Int = 20
     ) -> BakeResult? {
         let hdKeyframes = allKeyframes.filter { $0.hdJPEGData != nil }
         guard !worldMesh.isEmpty, !hdKeyframes.isEmpty else { return nil }
@@ -345,7 +421,13 @@ enum LidarTextureBaker {
         let vCount = src.vertices.count
         let kfCount = hdKeyframes.count
 
-        // Helper: project world vertex into normalized image coords [0..1] (top-left origin)
+        // Normalize sharpness scores into gentle [0.88 ... 1.15] quality multipliers
+        let maxSharp = max(1.0 as Float, hdKeyframes.map(\.sharpnessScore).max() ?? 1.0)
+        let sharpBonus: [Float] = hdKeyframes.map { kf in
+            let ratio = min(1.0, max(0.0, kf.sharpnessScore / maxSharp))
+            return 0.88 + 0.27 * ratio
+        }
+
         @inline(__always)
         func project(_ p: SIMD3<Float>, into kf: LidarColorKeyframe) -> (u: Float, v: Float, depth: Float)? {
             let cam4 = kf.worldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1.0)
@@ -370,7 +452,8 @@ enum LidarTextureBaker {
         func scoreTriangle(
             _ v0: SIMD3<Float>, _ v1: SIMD3<Float>, _ v2: SIMD3<Float>,
             centroid: SIMD3<Float>, faceNormal: SIMD3<Float>,
-            kf: LidarColorKeyframe, margin: Float = 0.018, minDot: Float = 0.16
+            kf: LidarColorKeyframe, bonus: Float,
+            margin: Float = 0.016, minDot: Float = 0.16
         ) -> Float {
             let toCam = kf.cameraPosition - centroid
             let distSq = simd_length_squared(toCam)
@@ -390,7 +473,6 @@ enum LidarTextureBaker {
                 return -1
             }
 
-            // Occlusion check at all 3 vertices + centroid
             if isOccluded(p0.u, p0.v, p0.depth, in: kf) ||
                isOccluded(p1.u, p1.v, p1.depth, in: kf) ||
                isOccluded(p2.u, p2.v, p2.depth, in: kf) {
@@ -403,14 +485,13 @@ enum LidarTextureBaker {
                 return -1
             }
 
-            // Prefer straight-on, close, centered views (sharpest pixels per meter)
             let du = uc - 0.5
             let dv = vc - 0.5
             let centerWeight = max(0.25, 1.0 - 1.05 * sqrt(du * du + dv * dv))
-            return (ndotv * ndotv * centerWeight) / (dc + 0.25)
+            return ((ndotv * ndotv * centerWeight) / (dc + 0.25)) * bonus
         }
 
-        // Precompute per-triangle geometry
+        // Precompute triangle geometry
         var triCentroids = [SIMD3<Float>](repeating: .zero, count: triCount)
         var triNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: triCount)
         var triAreas = [Float](repeating: 0, count: triCount)
@@ -428,7 +509,7 @@ enum LidarTextureBaker {
             triNormals[t] = len > 1e-7 ? (cross / len) : SIMD3<Float>(0, 1, 0)
         }
 
-        // Stage 1: Score every triangle against all HD keyframes (keep best + top 3 alternates)
+        // Stage 1: Score every triangle across all HD keyframes
         var bestKF = [Int16](repeating: -1, count: triCount)
         var bestScore = [Float](repeating: -1, count: triCount)
         var kfAreaVotes = [Float](repeating: 0, count: kfCount)
@@ -444,15 +525,13 @@ enum LidarTextureBaker {
 
             var topIdx: Int16 = -1
             var topScore: Float = -1
-
             for k in 0..<kfCount {
-                let s = scoreTriangle(v0, v1, v2, centroid: c, faceNormal: n, kf: hdKeyframes[k])
+                let s = scoreTriangle(v0, v1, v2, centroid: c, faceNormal: n, kf: hdKeyframes[k], bonus: sharpBonus[k])
                 if s > topScore {
                     topScore = s
                     topIdx = Int16(k)
                 }
             }
-
             if topIdx >= 0 {
                 bestKF[t] = topIdx
                 bestScore[t] = topScore
@@ -460,24 +539,23 @@ enum LidarTextureBaker {
             }
         }
 
-        // Stage 2: Select the top N most impactful keyframes so every atlas tile stays HD!
+        // Stage 2: Keep up to `maxMaterials` highest-coverage keyframes
         let rankedKFs = (0..<kfCount)
             .filter { kfAreaVotes[$0] > 0 }
             .sorted { kfAreaVotes[$0] > kfAreaVotes[$1] }
 
         guard !rankedKFs.isEmpty else { return nil }
 
-        let keptOriginalIndices = Array(rankedKFs.prefix(maxAtlasKeyframes))
-        let usedKFs = keptOriginalIndices.map { hdKeyframes[$0] }
+        let keptIndices = Array(rankedKFs.prefix(maxMaterials))
+        let usedKFs = keptIndices.map { hdKeyframes[$0] }
+        let usedBonuses = keptIndices.map { sharpBonus[$0] }
         let usedCount = usedKFs.count
 
-        // Map old keyframe index -> compact atlas slot index (0..<usedCount), or -1 if dropped
         var oldToSlot = [Int16](repeating: -1, count: kfCount)
-        for (slot, origKF) in keptOriginalIndices.enumerated() {
-            oldToSlot[origKF] = Int16(slot)
+        for (slot, origIdx) in keptIndices.enumerated() {
+            oldToSlot[origIdx] = Int16(slot)
         }
 
-        // Remap triangles; if a triangle's keyframe was pruned (or unseen), find best among surviving keyframes
         var triSlot = [Int16](repeating: -1, count: triCount)
         var triScore = [Float](repeating: -1, count: triCount)
 
@@ -488,7 +566,6 @@ enum LidarTextureBaker {
                 triScore[t] = bestScore[t]
                 continue
             }
-
             let i0 = Int(src.indices[t * 3])
             let i1 = Int(src.indices[t * 3 + 1])
             let i2 = Int(src.indices[t * 3 + 2])
@@ -499,9 +576,8 @@ enum LidarTextureBaker {
 
             var bestS: Float = -1
             var bestSlot: Int16 = -1
-            // Slightly relaxed margin/angle for fallback recovery
             for sIdx in 0..<usedCount {
-                let s = scoreTriangle(v0, v1, v2, centroid: c, faceNormal: n, kf: usedKFs[sIdx], margin: 0.012, minDot: 0.05)
+                let s = scoreTriangle(v0, v1, v2, centroid: c, faceNormal: n, kf: usedKFs[sIdx], bonus: usedBonuses[sIdx], margin: 0.010, minDot: 0.04)
                 if s > bestS {
                     bestS = s
                     bestSlot = Int16(sIdx)
@@ -511,11 +587,13 @@ enum LidarTextureBaker {
             triScore[t] = bestS
         }
 
-        // Stage 3: Build edge-adjacency graph & run 2 passes of spatial coherence smoothing
-        // Eliminates single-triangle "patchwork confetti" so flat walls stay on one seamless photo!
-        var edgeToFirstTri: [UInt64: Int32] = [:]
+        // Stage 3: Build triangle adjacency graph & run 3 passes of spatial coherence smoothing
+        // Also record shared edges for Stage 4 seam gain compensation
+        var edgeToFirstTri: [UInt64: (tri: Int32, u: UInt32, v: UInt32)] = [:]
         edgeToFirstTri.reserveCapacity(triCount * 2)
         var triNeighbors = [Int32](repeating: -1, count: triCount * 3)
+        var sharedEdges: [(tA: Int32, tB: Int32, u: UInt32, v: UInt32)] = []
+        sharedEdges.reserveCapacity(triCount)
 
         @inline(__always)
         func edgeKey(_ a: UInt32, _ b: UInt32) -> UInt64 {
@@ -531,19 +609,21 @@ enum LidarTextureBaker {
             let edges = [(a, b, 0), (b, c, 1), (c, a, 2)]
             for (u, v, localSlot) in edges {
                 let key = edgeKey(u, v)
-                if let other = edgeToFirstTri[key] {
+                if let prev = edgeToFirstTri[key] {
+                    let other = prev.tri
                     triNeighbors[t * 3 + localSlot] = other
                     let oBase = Int(other) * 3
                     if triNeighbors[oBase] == -1 { triNeighbors[oBase] = Int32(t) }
                     else if triNeighbors[oBase + 1] == -1 { triNeighbors[oBase + 1] = Int32(t) }
                     else if triNeighbors[oBase + 2] == -1 { triNeighbors[oBase + 2] = Int32(t) }
+                    sharedEdges.append((other, Int32(t), u, v))
                 } else {
-                    edgeToFirstTri[key] = Int32(t)
+                    edgeToFirstTri[key] = (Int32(t), u, v)
                 }
             }
         }
 
-        for _ in 0..<2 {
+        for _ in 0..<3 {
             var nextSlot = triSlot
             var nextScore = triScore
 
@@ -557,14 +637,12 @@ enum LidarTextureBaker {
                 let s1: Int16 = (n1 >= 0) ? triSlot[Int(n1)] : -1
                 let s2: Int16 = (n2 >= 0) ? triSlot[Int(n2)] : -1
 
-                // Find if >=2 neighbors agree on a candidate slot different from current
                 var candidate: Int16 = -1
                 if s0 >= 0 && (s0 == s1 || s0 == s2) && s0 != cur {
                     candidate = s0
                 } else if s1 >= 0 && s1 == s2 && s1 != cur {
                     candidate = s1
                 } else if cur == -1 {
-                    // Fill unassigned triangle from any valid neighbor
                     if s0 >= 0 { candidate = s0 }
                     else if s1 >= 0 { candidate = s1 }
                     else if s2 >= 0 { candidate = s2 }
@@ -580,12 +658,12 @@ enum LidarTextureBaker {
                 let candScore = scoreTriangle(
                     src.vertices[i0], src.vertices[i1], src.vertices[i2],
                     centroid: triCentroids[t], faceNormal: triNormals[t],
-                    kf: usedKFs[Int(candidate)],
-                    margin: 0.012,
-                    minDot: cur == -1 ? -0.05 : 0.12
+                    kf: usedKFs[Int(candidate)], bonus: usedBonuses[Int(candidate)],
+                    margin: 0.010,
+                    minDot: cur == -1 ? -0.05 : 0.11
                 )
 
-                if candScore > 0 && (cur == -1 || candScore >= triScore[t] * 0.52) {
+                if candScore > 0 && (cur == -1 || candScore >= triScore[t] * 0.48) {
                     nextSlot[t] = candidate
                     nextScore[t] = candScore
                 }
@@ -595,101 +673,270 @@ enum LidarTextureBaker {
             triScore = nextScore
         }
 
-        // Stage 4: Compute tight 4:3 UV-atlas layout (+1 neutral-gray fallback slot)
-        let hasUnassigned = triSlot.contains(-1)
-        let totalSlots = usedCount + (hasUnassigned ? 1 : 0)
-        let fallbackSlot = usedCount
-
-        let cols = max(1, Int(ceil(sqrt(Double(totalSlots)))))
-        let rows = max(1, (totalSlots + cols - 1) / cols)
-
-        let maxAtlasW = (totalSlots <= 9) ? 2400 : ((totalSlots <= 16) ? 3072 : 3840)
-        let refAspect = Double(usedKFs[0].hdHeight) / Double(max(1, usedKFs[0].hdWidth))
-        let rawTileW = min(usedKFs[0].hdWidth, maxAtlasW / cols)
-        let tileW = max(128, (rawTileW / 4) * 4)
-        let tileH = max(96, (Int((Double(tileW) * refAspect).rounded()) / 4) * 4)
-
-        let atlasW = cols * tileW
-        let atlasH = rows * tileH
-
-        // Draw all used HD JPEG keyframes into a single CoreGraphics RGB atlas
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
-        guard let ctx = CGContext(
-            data: nil,
-            width: atlasW,
-            height: atlasH,
-            bitsPerComponent: 8,
-            bytesPerRow: atlasW * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo.rawValue
-        ) else {
-            return nil
+        // Helper: 3x3 smoothed thumbnail RGB sample for stable exposure estimation
+        @inline(__always)
+        func sampleThumbPatchRGB(_ kf: LidarColorKeyframe, u: Float, v: Float) -> SIMD3<Float> {
+            let cx = min(kf.rgbWidth - 1, max(0, Int(u * Float(kf.rgbWidth - 1))))
+            let cy = min(kf.rgbHeight - 1, max(0, Int(v * Float(kf.rgbHeight - 1))))
+            var sum = SIMD3<Float>.zero
+            var cnt: Float = 0
+            let inv: Float = 1.0 / 255.0
+            for dy in -1...1 {
+                let yy = min(kf.rgbHeight - 1, max(0, cy + dy))
+                for dx in -1...1 {
+                    let xx = min(kf.rgbWidth - 1, max(0, cx + dx))
+                    let idx = (yy * kf.rgbWidth + xx) * 3
+                    sum += SIMD3<Float>(
+                        Float(kf.rgbData[idx]) * inv,
+                        Float(kf.rgbData[idx + 1]) * inv,
+                        Float(kf.rgbData[idx + 2]) * inv
+                    )
+                    cnt += 1
+                }
+            }
+            return sum / max(1, cnt)
         }
 
-        ctx.interpolationQuality = .high
-        // Neutral matte warm-gray background (also serves as the fallback slot for unseen triangles)
-        ctx.setFillColor(red: 0.75, green: 0.77, blue: 0.79, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: atlasW, height: atlasH))
+        // Stage 4: Seam Gain & White-Balance Compensation (smooths exposure jumps between frames!)
+        struct SeamAccum {
+            var sumA: SIMD3<Float> = .zero
+            var sumB: SIMD3<Float> = .zero
+            var count: Float = 0
+        }
+        var seamPairs: [Int: SeamAccum] = [:]
 
-        for slot in 0..<usedCount {
-            autoreleasepool {
-                guard let jpg = usedKFs[slot].hdJPEGData,
-                      let img = UIImage(data: jpg),
-                      let cgImg = img.cgImage else { return }
-                let col = slot % cols
-                let row = slot / cols
-                let px = col * tileW
-                let pyFromTop = row * tileH
-                // CGContext origin is bottom-left; map top-down row directly so SceneKit UV (0,0) = top-left!
-                let cgY = atlasH - pyFromTop - tileH
-                ctx.draw(cgImg, in: CGRect(x: px, y: cgY, width: tileW, height: tileH))
+        for edge in sharedEdges {
+            let sA = Int(triSlot[Int(edge.tA)])
+            let sB = Int(triSlot[Int(edge.tB)])
+            guard sA >= 0, sB >= 0, sA != sB else { continue }
+            let lo = min(sA, sB)
+            let hi = max(sA, sB)
+            let pairKey = lo * usedCount + hi
+
+            let pU = src.vertices[Int(edge.u)]
+            let pV = src.vertices[Int(edge.v)]
+            let pM = (pU + pV) * 0.5
+
+            for pt in [pU, pM, pV] {
+                guard let prLo = project(pt, into: usedKFs[lo]),
+                      let prHi = project(pt, into: usedKFs[hi]),
+                      prLo.u > 0.02 && prLo.u < 0.98 && prLo.v > 0.02 && prLo.v < 0.98,
+                      prHi.u > 0.02 && prHi.u < 0.98 && prHi.v > 0.02 && prHi.v < 0.98 else { continue }
+                let cLo = sampleThumbPatchRGB(usedKFs[lo], u: prLo.u, v: prLo.v)
+                let cHi = sampleThumbPatchRGB(usedKFs[hi], u: prHi.u, v: prHi.v)
+                // Ignore near-black shadows & clipped specular highlights
+                let lumaLo = 0.299 * cLo.x + 0.587 * cLo.y + 0.114 * cLo.z
+                let lumaHi = 0.299 * cHi.x + 0.587 * cHi.y + 0.114 * cHi.z
+                if lumaLo < 0.06 || lumaLo > 0.94 || lumaHi < 0.06 || lumaHi > 0.94 { continue }
+
+                var acc = seamPairs[pairKey] ?? SeamAccum()
+                acc.sumA += cLo
+                acc.sumB += cHi
+                acc.count += 1
+                seamPairs[pairKey] = acc
             }
         }
 
-        guard let atlasCG = ctx.makeImage(),
-              let atlasJPEG = UIImage(cgImage: atlasCG).jpegData(compressionQuality: 0.88) else {
-            return nil
+        // Solve per-slot RGB exposure gain multipliers via damped Gauss-Seidel least squares
+        var slotGain = [SIMD3<Float>](repeating: SIMD3<Float>(1, 1, 1), count: usedCount)
+        if !seamPairs.isEmpty {
+            struct SeamConstraint {
+                let a: Int
+                let b: Int
+                let meanA: SIMD3<Float>
+                let meanB: SIMD3<Float>
+                let weight: Float
+            }
+            var constraints: [SeamConstraint] = []
+            constraints.reserveCapacity(seamPairs.count)
+            for (key, acc) in seamPairs where acc.count >= 3 {
+                let a = key / usedCount
+                let b = key % usedCount
+                constraints.append(SeamConstraint(
+                    a: a,
+                    b: b,
+                    meanA: acc.sumA / acc.count,
+                    meanB: acc.sumB / acc.count,
+                    weight: min(60.0, acc.count)
+                ))
+            }
+
+            if !constraints.isEmpty {
+                let reg: Float = 2.5 // Soft prior anchoring global brightness near 1.0
+                for _ in 0..<28 {
+                    for ch in 0..<3 {
+                        var num = [Float](repeating: reg, count: usedCount)
+                        var den = [Float](repeating: reg, count: usedCount)
+                        for c in constraints {
+                            let ma = c.meanA[ch]
+                            let mb = c.meanB[ch]
+                            let w = c.weight
+                            num[c.a] += w * ma * mb * slotGain[c.b][ch]
+                            den[c.a] += w * ma * ma
+                            num[c.b] += w * mb * ma * slotGain[c.a][ch]
+                            den[c.b] += w * mb * mb
+                        }
+                        for s in 0..<usedCount {
+                            let target = num[s] / max(1e-5, den[s])
+                            let blended = slotGain[s][ch] * 0.35 + target * 0.65
+                            slotGain[s][ch] = min(1.32, max(0.76, blended))
+                        }
+                    }
+                }
+            }
         }
 
-        // Stage 5: Emit deduplicated vertices by (origVertexIndex, atlasSlot) with exact UV + RGB
+        // Stage 5: Compute Tight UV Bounding Box per active keyframe slot!
+        var slotMinU = [Float](repeating: 1.0, count: usedCount)
+        var slotMaxU = [Float](repeating: 0.0, count: usedCount)
+        var slotMinV = [Float](repeating: 1.0, count: usedCount)
+        var slotMaxV = [Float](repeating: 0.0, count: usedCount)
+        var slotTriCount = [Int](repeating: 0, count: usedCount)
+
+        for t in 0..<triCount {
+            let s = Int(triSlot[t])
+            guard s >= 0 && s < usedCount else { continue }
+            let i0 = Int(src.indices[t * 3])
+            let i1 = Int(src.indices[t * 3 + 1])
+            let i2 = Int(src.indices[t * 3 + 2])
+            guard i0 < vCount, i1 < vCount, i2 < vCount else { continue }
+            slotTriCount[s] += 1
+            for idx in [i0, i1, i2] {
+                if let proj = project(src.vertices[idx], into: usedKFs[s]) {
+                    let u = min(0.996, max(0.004, proj.u))
+                    let v = min(0.996, max(0.004, proj.v))
+                    slotMinU[s] = min(slotMinU[s], u)
+                    slotMaxU[s] = max(slotMaxU[s], u)
+                    slotMinV[s] = min(slotMinV[s], v)
+                    slotMaxV[s] = max(slotMaxV[s], v)
+                }
+            }
+        }
+
+        // Stage 6: Crop, Gain-Compensate, and Unsharp-Mask each active material texture!
+        // Working color space = sRGB so CIColorMatrix gain matches our exact sRGB seam ratios.
+        let srgbSpace = CGColorSpaceCreateDeviceRGB()
+        let bakeCIContext = CIContext(options: [
+            .useSoftwareRenderer: false,
+            .cacheIntermediates: false,
+            .workingColorSpace: srgbSpace
+        ])
+
+        struct CroppedRect {
+            let x: Int
+            let y: Int
+            let w: Int
+            let h: Int
+            let srcW: Int
+            let srcH: Int
+        }
+
+        let activeSlots = (0..<usedCount).filter { slotTriCount[$0] > 0 }
+        guard !activeSlots.isEmpty else { return nil }
+
+        // Adapt max single-tile side smoothly based on active material count to keep RAM & USDZ nimble
+        let maxTileSide: Int = (activeSlots.count <= 10) ? 1920 : ((activeSlots.count <= 15) ? 1600 : 1440)
+        var slotCrop = [CroppedRect?](repeating: nil, count: usedCount)
+        var slotTexData = [Data?](repeating: nil, count: usedCount)
+        var maxAchievedDim = 0
+
+        for s in activeSlots {
+            autoreleasepool {
+                guard let jpg = usedKFs[s].hdJPEGData,
+                      let uiImg = UIImage(data: jpg),
+                      let cgImg = uiImg.cgImage else { return }
+
+                let imgW = cgImg.width
+                let imgH = cgImg.height
+                guard imgW > 16, imgH > 16 else { return }
+
+                let padPx = 16
+                var x0 = max(0, Int(floor(slotMinU[s] * Float(imgW))) - padPx)
+                var x1 = min(imgW, Int(ceil(slotMaxU[s] * Float(imgW))) + padPx)
+                var y0 = max(0, Int(floor(slotMinV[s] * Float(imgH))) - padPx)
+                var y1 = min(imgH, Int(ceil(slotMaxV[s] * Float(imgH))) + padPx)
+
+                if x1 - x0 < 32 { x0 = 0; x1 = imgW }
+                if y1 - y0 < 32 { y0 = 0; y1 = imgH }
+
+                let cropW = x1 - x0
+                let cropH = y1 - y0
+                let cgRect = CGRect(x: x0, y: y0, width: cropW, height: cropH)
+                guard let croppedCG = cgImg.cropping(to: cgRect) else { return }
+
+                var ciImg = CIImage(cgImage: croppedCG)
+                let baseExtent = ciImg.extent
+
+                // Optional cap if cropped region exceeds maxTileSide
+                let longest = max(cropW, cropH)
+                var targetExtent = baseExtent
+                if longest > maxTileSide {
+                    let scale = CGFloat(maxTileSide) / CGFloat(longest)
+                    ciImg = ciImg.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                    targetExtent = CGRect(
+                        x: 0,
+                        y: 0,
+                        width: max(32, (CGFloat(cropW) * scale).rounded()),
+                        height: max(32, (CGFloat(cropH) * scale).rounded())
+                    )
+                }
+
+                // Apply per-channel seam gain / exposure alignment
+                let g = slotGain[s]
+                if abs(g.x - 1.0) > 0.01 || abs(g.y - 1.0) > 0.01 || abs(g.z - 1.0) > 0.01 {
+                    if let colorFilter = CIFilter(name: "CIColorMatrix") {
+                        colorFilter.setValue(ciImg, forKey: kCIInputImageKey)
+                        colorFilter.setValue(CIVector(x: CGFloat(g.x), y: 0, z: 0, w: 0), forKey: "inputRVector")
+                        colorFilter.setValue(CIVector(x: 0, y: CGFloat(g.y), z: 0, w: 0), forKey: "inputGVector")
+                        colorFilter.setValue(CIVector(x: 0, y: 0, z: CGFloat(g.z), w: 0), forKey: "inputBVector")
+                        colorFilter.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                        if let out = colorFilter.outputImage {
+                            ciImg = out
+                        }
+                    }
+                }
+
+                // Apply subtle optical sharpening (CIUnsharpMask)
+                if let sharpFilter = CIFilter(name: "CIUnsharpMask") {
+                    sharpFilter.setValue(ciImg, forKey: kCIInputImageKey)
+                    sharpFilter.setValue(1.15, forKey: kCIInputRadiusKey)
+                    sharpFilter.setValue(0.42, forKey: kCIInputIntensityKey)
+                    if let out = sharpFilter.outputImage {
+                        ciImg = out
+                    }
+                }
+
+                guard let finalCG = bakeCIContext.createCGImage(ciImg, from: targetExtent),
+                      let outJPEG = UIImage(cgImage: finalCG).jpegData(compressionQuality: 0.89) else {
+                    return
+                }
+
+                slotCrop[s] = CroppedRect(x: x0, y: y0, w: cropW, h: cropH, srcW: imgW, srcH: imgH)
+                slotTexData[s] = outJPEG
+                maxAchievedDim = max(maxAchievedDim, max(finalCG.width, finalCG.height))
+            }
+        }
+
+        // Stage 7: Emit deduplicated vertices by (origVertex, slot) and group indices per material!
         var outVertices: [SIMD3<Float>] = []
         var outNormals: [SIMD3<Float>] = []
         var outUVs: [SIMD2<Float>] = []
         var outColors: [SIMD3<Float>] = []
-        var outIndices: [UInt32] = []
+        var allOutIndices: [UInt32] = []
 
-        outVertices.reserveCapacity(Int(Double(vCount) * 1.4))
-        outNormals.reserveCapacity(Int(Double(vCount) * 1.4))
-        outUVs.reserveCapacity(Int(Double(vCount) * 1.4))
-        outColors.reserveCapacity(Int(Double(vCount) * 1.4))
-        outIndices.reserveCapacity(triCount * 3)
+        outVertices.reserveCapacity(Int(Double(vCount) * 1.45))
+        outNormals.reserveCapacity(Int(Double(vCount) * 1.45))
+        outUVs.reserveCapacity(Int(Double(vCount) * 1.45))
+        outColors.reserveCapacity(Int(Double(vCount) * 1.45))
+        allOutIndices.reserveCapacity(triCount * 3)
+
+        var perSlotIndices = [[UInt32]](repeating: [], count: usedCount)
+        var fallbackIndices: [UInt32] = []
 
         var vertSlotMap: [UInt64: UInt32] = [:]
-        vertSlotMap.reserveCapacity(Int(Double(vCount) * 1.4))
-
-        let invAtlasW = 1.0 / Float(atlasW)
-        let invAtlasH = 1.0 / Float(atlasH)
+        vertSlotMap.reserveCapacity(Int(Double(vCount) * 1.45))
+        let fallbackSlotTag = usedCount
         let fallbackRGB = SIMD3<Float>(0.75, 0.77, 0.79)
-        let fallbackCol = fallbackSlot % cols
-        let fallbackRow = fallbackSlot / cols
-        let fallbackUV = SIMD2<Float>(
-            (Float(fallbackCol * tileW) + Float(tileW) * 0.5) * invAtlasW,
-            (Float(fallbackRow * tileH) + Float(tileH) * 0.5) * invAtlasH
-        )
-
-        @inline(__always)
-        func sampleThumbRGB(_ kf: LidarColorKeyframe, u: Float, v: Float) -> SIMD3<Float> {
-            let x = min(kf.rgbWidth - 1, max(0, Int(u * Float(kf.rgbWidth - 1))))
-            let y = min(kf.rgbHeight - 1, max(0, Int(v * Float(kf.rgbHeight - 1))))
-            let idx = (y * kf.rgbWidth + x) * 3
-            let inv: Float = 1.0 / 255.0
-            return SIMD3<Float>(
-                Float(kf.rgbData[idx]) * inv,
-                Float(kf.rgbData[idx + 1]) * inv,
-                Float(kf.rgbData[idx + 2]) * inv
-            )
-        }
 
         for t in 0..<triCount {
             let i0 = src.indices[t * 3]
@@ -698,42 +945,38 @@ enum LidarTextureBaker {
             guard Int(i0) < vCount, Int(i1) < vCount, Int(i2) < vCount else { continue }
 
             let assigned = Int(triSlot[t])
-            let slot = (assigned >= 0 && assigned < usedCount) ? assigned : fallbackSlot
+            let validSlot = (assigned >= 0 && assigned < usedCount && slotTexData[assigned] != nil && slotCrop[assigned] != nil)
+            let slotTag = validSlot ? assigned : fallbackSlotTag
 
-            let col = slot % cols
-            let row = slot / cols
-            let px = Float(col * tileW)
-            let py = Float(row * tileH)
-            let twF = Float(tileW)
-            let thF = Float(tileH)
+            var emittedTri: [UInt32] = []
+            emittedTri.reserveCapacity(3)
 
             for origIdx in [i0, i1, i2] {
-                let mapKey = (UInt64(origIdx) << 16) | UInt64(slot & 0xFFFF)
+                let mapKey = (UInt64(origIdx) << 16) | UInt64(slotTag & 0xFFFF)
                 if let existing = vertSlotMap[mapKey] {
-                    outIndices.append(existing)
+                    emittedTri.append(existing)
                 } else {
                     let vPos = src.vertices[Int(origIdx)]
                     let vNorm = src.normals[Int(origIdx)]
-
                     let uv: SIMD2<Float>
                     let colRGB: SIMD3<Float>
 
-                    if slot < usedCount {
-                        let kf = usedKFs[slot]
+                    if validSlot, let crop = slotCrop[assigned] {
+                        let kf = usedKFs[assigned]
                         if let proj = project(vPos, into: kf) {
-                            let uClamped = min(0.992, max(0.008, proj.u))
-                            let vClamped = min(0.992, max(0.008, proj.v))
-                            uv = SIMD2<Float>(
-                                (px + uClamped * twF) * invAtlasW,
-                                (py + vClamped * thF) * invAtlasH
-                            )
-                            colRGB = sampleThumbRGB(kf, u: uClamped, v: vClamped)
+                            let uPx = proj.u * Float(crop.srcW)
+                            let vPx = proj.v * Float(crop.srcH)
+                            let uLocal = min(0.997, max(0.003, (uPx - Float(crop.x)) / Float(crop.w)))
+                            let vLocal = min(0.997, max(0.003, (vPx - Float(crop.y)) / Float(crop.h)))
+                            uv = SIMD2<Float>(uLocal, vLocal)
+                            let rawCol = sampleThumbPatchRGB(kf, u: min(0.99, max(0.01, proj.u)), v: min(0.99, max(0.01, proj.v)))
+                            colRGB = simd_clamp(rawCol * slotGain[assigned], .zero, SIMD3<Float>(repeating: 1))
                         } else {
-                            uv = fallbackUV
+                            uv = SIMD2<Float>(0.5, 0.5)
                             colRGB = fallbackRGB
                         }
                     } else {
-                        uv = fallbackUV
+                        uv = SIMD2<Float>(0.5, 0.5)
                         colRGB = fallbackRGB
                     }
 
@@ -743,28 +986,83 @@ enum LidarTextureBaker {
                     outNormals.append(vNorm)
                     outUVs.append(uv)
                     outColors.append(colRGB)
-                    outIndices.append(newIdx)
+                    emittedTri.append(newIdx)
                 }
+            }
+
+            allOutIndices.append(contentsOf: emittedTri)
+            if validSlot {
+                perSlotIndices[assigned].append(contentsOf: emittedTri)
+            } else {
+                fallbackIndices.append(contentsOf: emittedTri)
             }
         }
 
-        guard !outVertices.isEmpty, outIndices.count >= 3 else { return nil }
+        // Assemble final Multi-Material groups
+        var materialGroups: [MeshMaterialGroup] = []
+        for s in 0..<usedCount {
+            if !perSlotIndices[s].isEmpty, let tex = slotTexData[s] {
+                materialGroups.append(MeshMaterialGroup(
+                    name: "mat_\(materialGroups.count)",
+                    textureData: tex,
+                    indices: perSlotIndices[s]
+                ))
+            }
+        }
 
-        let texturedMesh = RawMeshData(
+        // Add tiny 8x8 neutral-gray fallback material if any unseen triangles exist
+        if !fallbackIndices.isEmpty, let grayData = makeSolidColorJPEG(r: 192, g: 196, b: 202) {
+            materialGroups.append(MeshMaterialGroup(
+                name: "mat_fallback",
+                textureData: grayData,
+                indices: fallbackIndices
+            ))
+        }
+
+        guard !outVertices.isEmpty, !materialGroups.isEmpty else { return nil }
+
+        let mesh = RawMeshData(
             vertices: outVertices,
             normals: outNormals,
             colors: outColors,
             texCoords: outUVs,
-            texturePNGData: atlasJPEG,
-            indices: outIndices
+            texturePNGData: nil,
+            multiMaterials: materialGroups,
+            indices: allOutIndices
         )
 
         return BakeResult(
-            mesh: texturedMesh,
-            usedKeyframeCount: usedCount,
-            atlasWidth: atlasW,
-            atlasHeight: atlasH
+            mesh: mesh,
+            materialCount: materialGroups.count,
+            maxTextureDim: maxAchievedDim
         )
+    }
+
+    private static func makeSolidColorJPEG(r: UInt8, g: UInt8, b: UInt8) -> Data? {
+        let size = 8
+        var rgba = [UInt8](repeating: 255, count: size * size * 4)
+        for i in 0..<(size * size) {
+            rgba[i * 4] = r
+            rgba[i * 4 + 1] = g
+            rgba[i * 4 + 2] = b
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        let img: UIImage? = rgba.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: UnsafeMutableRawPointer(mutating: ptr),
+                    width: size,
+                    height: size,
+                    bitsPerComponent: 8,
+                    bytesPerRow: size * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo.rawValue
+                  ),
+                  let cg = ctx.makeImage() else { return nil }
+            return UIImage(cgImage: cg)
+        }
+        return img?.jpegData(compressionQuality: 0.9)
     }
 }
 

@@ -3,6 +3,7 @@ import Combine
 import AVFoundation
 import CoreVideo
 import CoreGraphics
+import CoreImage
 import UIKit
 import simd
 
@@ -265,6 +266,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
     private var synchronizer: AVCaptureDataOutputSynchronizer?
 
     private let lock = NSLock()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private var settings = TrueDepthCaptureSettings()
     private var isCapturingBurst = false
     private var capturedFrameCount = 0
@@ -276,6 +278,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
     private var colorSumB: [Float] = []
     private var colorCount: [Int] = []
     private var capturedPhotoPNG: Data?
+    private var bestPhotoSharpness: Float = -1
     private var lastFX: Float = 520
     private var lastFY: Float = 520
     private var lastCX: Float = 320
@@ -318,6 +321,7 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         colorSumB = []
         colorCount = []
         capturedPhotoPNG = nil
+        bestPhotoSharpness = -1
         depthW = 0
         depthH = 0
         lock.unlock()
@@ -329,53 +333,65 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         capturedFrameCount = 0
         depthSamples = []
         capturedPhotoPNG = nil
+        bestPhotoSharpness = -1
         lock.unlock()
     }
 
-    private func encodeCrispPhotoTexturePNG(from videoBase: UnsafeMutableRawPointer, width: Int, height: Int, bytesPerRow: Int) -> Data? {
-        // Cap texture width at 1280 for sharp quality + fast USDZ export
-        let scale = max(1, (width + 1279) / 1280)
-        let tw = width / scale
-        let th = height / scale
-        guard tw > 0, th > 0 else { return nil }
+    private func computeBGRASharpness(from videoBase: UnsafeMutableRawPointer, width: Int, height: Int, bytesPerRow: Int) -> Float {
+        guard width > 40, height > 40 else { return 0 }
+        let ptr = videoBase.assumingMemoryBound(to: UInt8.self)
+        let x0 = width / 4, x1 = (width * 3) / 4
+        let y0 = height / 4, y1 = (height * 3) / 4
+        let sx = max(2, (x1 - x0) / 56)
+        let sy = max(2, (y1 - y0) / 44)
+        let d = max(1, width / 960)
 
-        var rgba = [UInt8](repeating: 255, count: tw * th * 4)
-        let srcPtr = videoBase.assumingMemoryBound(to: UInt8.self)
+        var sum: Double = 0
+        var cnt = 0
+        var y = y0
+        while y < y1 {
+            let rC = ptr.advanced(by: y * bytesPerRow)
+            let rU = ptr.advanced(by: max(0, y - d) * bytesPerRow)
+            let rD = ptr.advanced(by: min(height - 1, y + d) * bytesPerRow)
+            var x = x0
+            while x < x1 {
+                // Green channel is the sharpest proxy for luminance in BGRA
+                let c = Int(rC[x * 4 + 1])
+                let l = Int(rC[max(0, x - d) * 4 + 1])
+                let r = Int(rC[min(width - 1, x + d) * 4 + 1])
+                let u = Int(rU[x * 4 + 1])
+                let dn = Int(rD[x * 4 + 1])
+                sum += Double(abs(4 * c - l - r - u - dn))
+                cnt += 1
+                x += sx
+            }
+            y += sy
+        }
+        return cnt > 0 ? Float(sum / Double(cnt)) : 0
+    }
 
-        for ty in 0..<th {
-            let sy = ty * scale
-            let sRow = srcPtr.advanced(by: sy * bytesPerRow)
-            let dRow = ty * tw * 4
-            for tx in 0..<tw {
-                let sx = tx * scale
-                let sOff = sx * 4
-                let dOff = dRow + tx * 4
-                rgba[dOff]     = sRow[sOff + 2] // R
-                rgba[dOff + 1] = sRow[sOff + 1] // G
-                rgba[dOff + 2] = sRow[sOff]     // B
-                rgba[dOff + 3] = 255
+    private func encodeCrispPhotoTexturePNG(from videoPixelBuffer: CVPixelBuffer) -> Data? {
+        let w = CVPixelBufferGetWidth(videoPixelBuffer)
+        let h = CVPixelBufferGetHeight(videoPixelBuffer)
+        guard w > 0, h > 0 else { return nil }
+
+        // Keep native Full-Res front-camera texture (no 1280px cap!) with gentle GPU sharpening
+        var ciImage = CIImage(cvPixelBuffer: videoPixelBuffer)
+        let targetExtent = ciImage.extent
+
+        if let sharp = CIFilter(name: "CIUnsharpMask") {
+            sharp.setValue(ciImage, forKey: kCIInputImageKey)
+            sharp.setValue(1.0, forKey: kCIInputRadiusKey)
+            sharp.setValue(0.35, forKey: kCIInputIntensityKey)
+            if let out = sharp.outputImage {
+                ciImage = out
             }
         }
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
-        let uiImage: UIImage? = rgba.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.baseAddress,
-                  let ctx = CGContext(
-                    data: UnsafeMutableRawPointer(mutating: ptr),
-                    width: tw,
-                    height: th,
-                    bitsPerComponent: 8,
-                    bytesPerRow: tw * 4,
-                    space: colorSpace,
-                    bitmapInfo: bitmapInfo.rawValue
-                  ),
-                  let cgImg = ctx.makeImage() else {
-                return nil
-            }
-            return UIImage(cgImage: cgImg)
-        }
-        return uiImage?.pngData()
+        guard let cgImg = ciContext.createCGImage(ciImage, from: targetExtent) else { return nil }
+        let ui = UIImage(cgImage: cgImg)
+        // High-quality JPEG (0.94) for >1600px full-res frames keeps USDZ crisp & fast; lossless PNG for smaller frames
+        return (max(w, h) > 1600) ? ui.jpegData(compressionQuality: 0.94) : ui.pngData()
     }
 
     private func configureAndRun() {
@@ -398,14 +414,15 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
             }
             guard !depthFormats.isEmpty else { continue }
             let vDims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            guard vDims.width <= 1920 else { continue }
+            guard vDims.width <= 3840 else { continue }
 
             for df in depthFormats {
                 let dDims = CMVideoFormatDescriptionGetDimensions(df.formatDescription)
                 let sub = CMFormatDescriptionGetMediaSubType(df.formatDescription)
-                let isDepth32 = (sub == kCVPixelFormatType_DepthFloat32) ? 1000 : 0
-                let is4by3 = (abs(Double(vDims.width) / Double(max(1, vDims.height)) - 4.0 / 3.0) < 0.05) ? 500 : 0
-                let score = Int(dDims.width) * 10 + isDepth32 + is4by3 - abs(Int(vDims.width) - 1280) / 8
+                let isDepth32 = (sub == kCVPixelFormatType_DepthFloat32) ? 5000 : 0
+                let is4by3 = (abs(Double(vDims.width) / Double(max(1, vDims.height)) - 4.0 / 3.0) < 0.05) ? 2000 : 0
+                // Prefer maximum depth resolution (640x480) + Full-Res RGB texture (1920x1440 / 3088x2316)
+                let score = Int(dDims.width) * 20 + isDepth32 + is4by3 + Int(vDims.width)
                 if score > bestScore {
                     bestScore = score
                     bestVideoFormat = format
@@ -525,108 +542,133 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         let capturing = isCapturingBurst
         lock.unlock()
 
+        var needEncodeSharpPhoto = false
+        var candidateSharpness: Float = -1
+        var burstJustFinished = false
+        var burstProgressVal: Double? = nil
+
+        // Lock buffers for fast CPU sampling only; unlock before GPU CIContext encoding
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
         CVPixelBufferLockBaseAddress(videoPixelBuffer, .readOnly)
-        defer {
-            CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
-            CVPixelBufferUnlockBaseAddress(videoPixelBuffer, .readOnly)
-        }
 
-        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap),
-              let videoBase = CVPixelBufferGetBaseAddress(videoPixelBuffer) else { return }
+        if let depthBase = CVPixelBufferGetBaseAddress(depthMap),
+           let videoBase = CVPixelBufferGetBaseAddress(videoPixelBuffer) {
+            let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+            let videoBytesPerRow = CVPixelBufferGetBytesPerRow(videoPixelBuffer)
+            let minZ = curSettings.minDepthMeters
+            let maxZ = max(minZ + 0.05, curSettings.maxDepthMeters)
 
-        let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
-        let videoBytesPerRow = CVPixelBufferGetBytesPerRow(videoPixelBuffer)
-        let minZ = curSettings.minDepthMeters
-        let maxZ = max(minZ + 0.05, curSettings.maxDepthMeters)
+            if capturing {
+                let target = max(5, curSettings.sampleFrameCount)
+                let frameSharp = computeBGRASharpness(from: videoBase, width: vw, height: vh, bytesPerRow: videoBytesPerRow)
 
-        // Burst accumulation
-        if capturing {
-            var completedPayload: TrueDepthAccumulatedFrame?
-            var progressVal: Double = 0
-            let target = max(5, curSettings.sampleFrameCount)
+                lock.lock()
+                if isCapturingBurst {
+                    if depthW != w || depthH != h || depthSamples.count != w * h {
+                        depthW = w
+                        depthH = h
+                        depthSamples = Array(repeating: [], count: w * h)
+                        colorSumR = Array(repeating: 0, count: w * h)
+                        colorSumG = Array(repeating: 0, count: w * h)
+                        colorSumB = Array(repeating: 0, count: w * h)
+                        colorCount = Array(repeating: 0, count: w * h)
+                        capturedPhotoPNG = nil
+                        bestPhotoSharpness = -1
+                        capturedFrameCount = 0
+                    }
 
-            lock.lock()
-            if isCapturingBurst {
-                if depthW != w || depthH != h || depthSamples.count != w * h {
-                    depthW = w
-                    depthH = h
-                    depthSamples = Array(repeating: [], count: w * h)
-                    colorSumR = Array(repeating: 0, count: w * h)
-                    colorSumG = Array(repeating: 0, count: w * h)
-                    colorSumB = Array(repeating: 0, count: w * h)
-                    colorCount = Array(repeating: 0, count: w * h)
-                    capturedPhotoPNG = nil
-                    capturedFrameCount = 0
-                }
+                    lastFX = fx; lastFY = fy; lastCX = cx; lastCY = cy
 
-                lastFX = fx; lastFY = fy; lastCX = cx; lastCY = cy
-
-                // Capture crisp full-res RGB texture from the middle frame of the burst
-                if capturedPhotoPNG == nil && capturedFrameCount == target / 2 {
-                    capturedPhotoPNG = encodeCrispPhotoTexturePNG(
-                        from: videoBase,
-                        width: vw,
-                        height: vh,
-                        bytesPerRow: videoBytesPerRow
-                    )
-                }
-
-                let vPtrBase = videoBase.assumingMemoryBound(to: UInt8.self)
-                for y in 0..<h {
-                    let dRow = depthBase.advanced(by: y * depthBytesPerRow).assumingMemoryBound(to: Float.self)
-                    let vy = min(vh - 1, (y * vh) / h)
-                    let vRow = vPtrBase.advanced(by: vy * videoBytesPerRow)
-                    for x in 0..<w {
-                        let z = dRow[x]
-                        if z.isFinite && z >= minZ && z <= maxZ {
-                            let idx = y * w + x
-                            depthSamples[idx].append(z)
-                            let vx = min(vw - 1, (x * vw) / w)
-                            let px = vx * 4
-                            colorSumB[idx] += Float(vRow[px]) / 255.0
-                            colorSumG[idx] += Float(vRow[px + 1]) / 255.0
-                            colorSumR[idx] += Float(vRow[px + 2]) / 255.0
-                            colorCount[idx] += 1
+                    if capturedFrameCount >= 3 && capturedFrameCount <= max(4, target - 2) {
+                        if capturedPhotoPNG == nil || frameSharp > bestPhotoSharpness {
+                            needEncodeSharpPhoto = true
+                            candidateSharpness = frameSharp
                         }
                     }
-                }
 
-                capturedFrameCount += 1
-                progressVal = min(1.0, Double(capturedFrameCount) / Double(target))
-
-                if capturedFrameCount >= target {
-                    if capturedPhotoPNG == nil {
-                        capturedPhotoPNG = encodeCrispPhotoTexturePNG(
-                            from: videoBase,
-                            width: vw,
-                            height: vh,
-                            bytesPerRow: videoBytesPerRow
-                        )
+                    let vPtrBase = videoBase.assumingMemoryBound(to: UInt8.self)
+                    for y in 0..<h {
+                        let dRow = depthBase.advanced(by: y * depthBytesPerRow).assumingMemoryBound(to: Float.self)
+                        let vy = min(vh - 1, (y * vh) / h)
+                        let vRow = vPtrBase.advanced(by: vy * videoBytesPerRow)
+                        for x in 0..<w {
+                            let z = dRow[x]
+                            if z.isFinite && z >= minZ && z <= maxZ {
+                                let idx = y * w + x
+                                depthSamples[idx].append(z)
+                                let vx = min(vw - 1, (x * vw) / w)
+                                let px = vx * 4
+                                colorSumB[idx] += Float(vRow[px]) / 255.0
+                                colorSumG[idx] += Float(vRow[px + 1]) / 255.0
+                                colorSumR[idx] += Float(vRow[px + 2]) / 255.0
+                                colorCount[idx] += 1
+                            }
+                        }
                     }
-                    isCapturingBurst = false
-                    completedPayload = TrueDepthAccumulatedFrame(
-                        width: w,
-                        height: h,
-                        depthSamples: depthSamples,
-                        colorSumR: colorSumR,
-                        colorSumG: colorSumG,
-                        colorSumB: colorSumB,
-                        colorCount: colorCount,
-                        photoTexturePNG: capturedPhotoPNG,
-                        fx: lastFX,
-                        fy: lastFY,
-                        cx: lastCX,
-                        cy: lastCY,
-                        settings: curSettings
-                    )
-                    depthSamples = []
-                    capturedPhotoPNG = nil
+
+                    capturedFrameCount += 1
+                    burstProgressVal = min(1.0, Double(capturedFrameCount) / Double(target))
+
+                    if capturedFrameCount >= target {
+                        if capturedPhotoPNG == nil {
+                            needEncodeSharpPhoto = true
+                            candidateSharpness = frameSharp
+                        }
+                        burstJustFinished = true
+                    }
                 }
+                lock.unlock()
+            }
+        }
+
+        CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
+        CVPixelBufferUnlockBaseAddress(videoPixelBuffer, .readOnly)
+
+        // Encode sharpest full-res photo texture with GPU CIContext while buffers & locks are completely free
+        if needEncodeSharpPhoto {
+            var encodedData: Data?
+            autoreleasepool {
+                encodedData = encodeCrispPhotoTexturePNG(from: videoPixelBuffer)
+            }
+            if let encodedData {
+                lock.lock()
+                if capturedPhotoPNG == nil || candidateSharpness >= bestPhotoSharpness {
+                    capturedPhotoPNG = encodedData
+                    bestPhotoSharpness = candidateSharpness
+                }
+                lock.unlock()
+            }
+        }
+
+        if let progressVal = burstProgressVal {
+            onBurstProgress?(progressVal)
+        }
+
+        if burstJustFinished {
+            var completedPayload: TrueDepthAccumulatedFrame?
+            lock.lock()
+            if isCapturingBurst {
+                isCapturingBurst = false
+                completedPayload = TrueDepthAccumulatedFrame(
+                    width: w,
+                    height: h,
+                    depthSamples: depthSamples,
+                    colorSumR: colorSumR,
+                    colorSumG: colorSumG,
+                    colorSumB: colorSumB,
+                    colorCount: colorCount,
+                    photoTexturePNG: capturedPhotoPNG,
+                    fx: lastFX,
+                    fy: lastFY,
+                    cx: lastCX,
+                    cy: lastCY,
+                    settings: curSettings
+                )
+                depthSamples = []
+                capturedPhotoPNG = nil
+                bestPhotoSharpness = -1
             }
             lock.unlock()
-
-            onBurstProgress?(progressVal)
             if let payload = completedPayload {
                 onBurstCompleted?(payload)
             }
@@ -636,6 +678,19 @@ private final class TrueDepthCaptureController: NSObject, AVCaptureDataOutputSyn
         let now = CFAbsoluteTimeGetCurrent()
         guard now - lastPreviewTimestamp >= 0.048 else { return }
         lastPreviewTimestamp = now
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        CVPixelBufferLockBaseAddress(videoPixelBuffer, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
+            CVPixelBufferUnlockBaseAddress(videoPixelBuffer, .readOnly)
+        }
+        guard let depthBase = CVPixelBufferGetBaseAddress(depthMap),
+              let videoBase = CVPixelBufferGetBaseAddress(videoPixelBuffer) else { return }
+        let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+        let videoBytesPerRow = CVPixelBufferGetBytesPerRow(videoPixelBuffer)
+        let minZ = curSettings.minDepthMeters
+        let maxZ = max(minZ + 0.05, curSettings.maxDepthMeters)
 
         // Center rangefinder (median of 5x5 block)
         var centerVals: [Float] = []

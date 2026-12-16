@@ -13,6 +13,7 @@ final class LidarScannerController: ObservableObject {
     @Published var triangleCount = 0
     @Published var vertexCount = 0
     @Published var colorKeyframeCount = 0
+    @Published var cameraResBadge = "HD"
     @Published var trackingStatus = "Инициализация…"
 
     let colorRecorder = LidarColorFrameRecorder()
@@ -21,6 +22,28 @@ final class LidarScannerController: ObservableObject {
     func runSession(reset: Bool = false) {
         guard let arView else { return }
         let config = ARWorldTrackingConfiguration()
+
+        // Enable highest-resolution ARKit video format (4K 3840x2160 on iPhone 14 Pro!)
+        let backFormats = ARWorldTrackingConfiguration.supportedVideoFormats.filter {
+            $0.captureDevicePosition == .back && $0.framesPerSecond >= 30
+        }
+        if let bestFormat = backFormats.max(by: { a, b in
+            let areaA = a.imageResolution.width * a.imageResolution.height
+            let areaB = b.imageResolution.width * b.imageResolution.height
+            if areaA != areaB { return areaA < areaB }
+            return a.framesPerSecond < b.framesPerSecond
+        }) {
+            config.videoFormat = bestFormat
+            let w = Int(bestFormat.imageResolution.width)
+            if w >= 3800 {
+                cameraResBadge = "4K"
+            } else if w >= 1900 {
+                cameraResBadge = "FullHD"
+            } else {
+                cameraResBadge = "HD"
+            }
+        }
+
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             config.sceneReconstruction = .meshWithClassification
         } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
@@ -220,7 +243,7 @@ struct LidarMeshScannerView: View {
                                 .foregroundStyle(.indigo)
                             if controller.textureMode != .none {
                                 Text(controller.textureMode == .hdTexture
-                                     ? "• 📸 \(controller.colorKeyframeCount) HD"
+                                     ? "• 📸 \(controller.colorKeyframeCount) (\(controller.cameraResBadge))"
                                      : "• 🎨 \(controller.colorKeyframeCount)")
                                     .foregroundStyle(.cyan)
                             }
@@ -248,7 +271,7 @@ struct LidarMeshScannerView: View {
 
                 // Bottom HUD
                 VStack(spacing: 10) {
-                    // Texture Quality Picker (HD Фото / Цвет вершин / Без цвета)
+                    // Texture Quality Picker (4K / HD Фото / Цвет вершин / Без цвета)
                     HStack(spacing: 6) {
                         ForEach(LidarTextureMode.allCases) { mode in
                             let selected = (controller.textureMode == mode)
@@ -363,7 +386,7 @@ struct LidarMeshScannerView: View {
 
     private var saveButtonTitle: String {
         switch controller.textureMode {
-        case .hdTexture: return "Сохранить (HD Фото)"
+        case .hdTexture: return "Сохранить (\(controller.cameraResBadge) Фото)"
         case .vertexColor: return "Сохранить с цветом"
         case .none: return "Сохранить 3D"
         }
@@ -381,7 +404,7 @@ struct LidarMeshScannerView: View {
         case .hdTexture:
             exportStageText = captured.keyframes.isEmpty
                 ? "Сборка USDZ / STL / OBJ / PLY…"
-                : "Выбор лучших ракурсов и сборка HD UV-атласа (\(captured.keyframes.count) кадров)…"
+                : "Выравнивание яркости швов и запекание HD-текстур (\(captured.keyframes.count) кадров)…"
         case .vertexColor:
             exportStageText = "Проецирование цвета вершин (\(captured.keyframes.count) кадров)…"
         case .none:
@@ -406,13 +429,12 @@ struct LidarMeshScannerView: View {
 
                     switch captured.mode {
                     case .hdTexture:
-                        if let baked = LidarTextureBaker.bakeHDTextureAtlas(from: mesh, keyframes: captured.keyframes) {
+                        if let baked = LidarTextureBaker.bakeMultiMaterialHDTextures(from: mesh, keyframes: captured.keyframes) {
                             var finalMesh = baked.mesh
                             finalMesh.centerAtOrigin()
-                            let note = "HD-фототекстура \(baked.atlasWidth)×\(baked.atlasHeight) по \(baked.usedKeyframeCount) кадрам"
+                            let note = "Мультиматериал: \(baked.materialCount) HD-текстур (до \(baked.maxTextureDim) px), выравнивание швов"
                             return (finalMesh, note)
                         } else if !captured.keyframes.isEmpty {
-                            // Graceful fallback to vertex colors if HD frames were unavailable
                             LidarColorizer.applyColors(to: &mesh, keyframes: captured.keyframes)
                             mesh.centerAtOrigin()
                             return (mesh, "цвет вершин по \(captured.keyframes.count) кадрам")
@@ -442,7 +464,7 @@ struct LidarMeshScannerView: View {
                     return
                 }
 
-                exportStageText = "Запись USDZ / STL / OBJ / PLY…"
+                exportStageText = "Упаковка Multi-Material USDZ / OBJ / STL / PLY…"
 
                 let item = try await scansManager.saveMeshScan(
                     mesh: processed.mesh,

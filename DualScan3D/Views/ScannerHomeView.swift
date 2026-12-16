@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+
 struct ScannerHomeView: View {
     @EnvironmentObject private var scansManager: ScansManager
     @State private var activeMode: ScanMode?
@@ -18,7 +19,7 @@ struct ScannerHomeView: View {
                                 .font(.largeTitle.bold())
                                 .foregroundStyle(.white)
                             Spacer()
-                            Text("v2.0")
+                            Text("v2.5")
                                 .font(.caption.bold().monospaced())
                                 .foregroundStyle(.cyan)
                                 .padding(.horizontal, 10)
