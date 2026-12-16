@@ -131,6 +131,30 @@ final class ScansManager: ObservableObject {
         return item
     }
 
+
+    func registerRawPhotosOnlyScan(
+        folderName: String,
+        mode: ScanMode,
+        defaultNamePrefix: String,
+        rawImagesFolderName: String,
+        rawImagesCount: Int,
+        notes: String? = nil
+    ) -> ScanItem {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd.MM HH:mm"
+        let item = ScanItem(
+            name: "\(defaultNamePrefix) \(formatter.string(from: Date()))",
+            mode: mode,
+            folderName: folderName,
+            rawImagesFolderName: rawImagesFolderName,
+            rawImagesCount: rawImagesCount,
+            notes: notes
+        )
+        scans.insert(item, at: 0)
+        persistScans()
+        return item
+    }
+
     nonisolated private static func fastMeasureUSDZ(at url: URL) -> (dimensions: ScanDimensions?, vertices: Int, triangles: Int) {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return (nil, 0, 0)

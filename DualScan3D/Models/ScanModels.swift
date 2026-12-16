@@ -7,6 +7,7 @@ import AVFoundation
 
 enum ScanMode: String, Codable, CaseIterable, Identifiable {
     case objectCapture
+    case turntable
     case trueDepth
     case lidarMesh
     case roomPlan
@@ -16,6 +17,7 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .objectCapture: return "Объекты (Фото)"
+        case .turntable: return "Поворотный столик"
         case .trueDepth: return "Фронтальная TrueDepth"
         case .lidarMesh: return "LiDAR 3D-сетка"
         case .roomPlan: return "План комнаты"
@@ -25,6 +27,7 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var shortTitle: String {
         switch self {
         case .objectCapture: return "Объекты"
+        case .turntable: return "Столик"
         case .trueDepth: return "TrueDepth"
         case .lidarMesh: return "LiDAR"
         case .roomPlan: return "Комната"
@@ -34,11 +37,13 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .objectCapture:
-            return "Фотограмметрия 360° с текстурами + экспорт исходников для ПК (RealityCapture / Meshroom)"
+            return "Фотограмметрия 360° обходом камеры + экспорт исходников для ПК (RealityCapture / Meshroom)"
+        case .turntable:
+            return "Телефон на штативе, объект вращается: автоинтервал, блок фокуса/света, AI-маска фона и 3D-сборка"
         case .trueDepth:
             return "ИК-проектор Face ID: высокая точность для мелких деталей (14–45 см) + режим твёрдого тела для STL"
         case .lidarMesh:
-            return "Быстрая 3D-сетка крупных объектов и помещений в реальном времени с фильтром дистанции"
+            return "4K/HD-фототекстуры и быстрая 3D-сетка крупных объектов и помещений с фильтром дистанции"
         case .roomPlan:
             return "Автоматическое распознавание стен, дверей, окон и мебели в чистый 3D-план"
         }
@@ -47,8 +52,9 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var accuracyBadge: String {
         switch self {
         case .objectCapture: return "~1–2 мм (ПК: 0.3 мм)"
+        case .turntable: return "~0.5–1.5 мм (ПК: 0.2 мм)"
         case .trueDepth: return "~0.5–1.5 мм"
-        case .lidarMesh: return "~1–3 см"
+        case .lidarMesh: return "~1–3 см (4K Фото)"
         case .roomPlan: return "План ±2 см"
         }
     }
@@ -56,6 +62,7 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .objectCapture: return "cube.transparent.fill"
+        case .turntable: return "rotate.3d"
         case .trueDepth: return "faceid"
         case .lidarMesh: return "skew"
         case .roomPlan: return "square.split.bottomrightquarter"
@@ -65,6 +72,7 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable {
     var accentColor: Color {
         switch self {
         case .objectCapture: return Color(red: 0.22, green: 0.83, blue: 0.96)
+        case .turntable: return Color(red: 0.96, green: 0.38, blue: 0.62)
         case .trueDepth: return Color(red: 0.20, green: 0.86, blue: 0.60)
         case .lidarMesh: return Color(red: 0.55, green: 0.52, blue: 0.98)
         case .roomPlan: return Color(red: 0.98, green: 0.68, blue: 0.26)
@@ -211,6 +219,14 @@ struct DeviceCapabilities {
         ObjectCaptureSession.isSupported && PhotogrammetrySession.isSupported
     }
 
+    static var supportsTurntable: Bool {
+        AVCaptureDevice.default(for: .video) != nil
+    }
+
+    static var supportsOnDevicePhotogrammetry: Bool {
+        PhotogrammetrySession.isSupported
+    }
+
     static var supportsTrueDepth: Bool {
         AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil
     }
@@ -226,6 +242,7 @@ struct DeviceCapabilities {
     static func isSupported(_ mode: ScanMode) -> Bool {
         switch mode {
         case .objectCapture: return supportsObjectCapture
+        case .turntable: return supportsTurntable
         case .trueDepth: return supportsTrueDepth
         case .lidarMesh: return supportsLidarMesh
         case .roomPlan: return supportsRoomPlan

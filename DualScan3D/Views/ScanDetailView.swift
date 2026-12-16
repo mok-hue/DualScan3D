@@ -1,6 +1,7 @@
 import SwiftUI
-import QuickLook
 import UIKit
+import QuickLook
+
 struct ScanDetailView: View {
     @EnvironmentObject private var scansManager: ScansManager
     @Environment(\.dismiss) private var dismiss
@@ -99,20 +100,29 @@ struct ScanDetailView: View {
                     } else {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .fill(Color.white.opacity(0.05))
-                            .frame(height: 220)
+                            .frame(height: 200)
                             .overlay(
                                 VStack(spacing: 8) {
-                                    Image(systemName: "cube.transparent")
+                                    Image(systemName: scan.rawImagesFolderName != nil ? "photo.stack.fill" : "cube.transparent")
                                         .font(.largeTitle)
-                                        .foregroundStyle(.secondary)
-                                    Text("3D-файл предпросмотра отсутствует")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(scan.mode.accentColor)
+                                    Text(scan.rawImagesFolderName != nil
+                                         ? "Набор исходных фото для ПК (\(scan.rawImagesCount) кадров)"
+                                         : "3D-файл предпросмотра отсутствует")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                    if scan.rawImagesFolderName != nil {
+                                        Text("Выгрузите .ZIP ниже для RealityCapture или Meshroom")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
+                                .padding()
                             )
                     }
 
                     // Overlay toolbar over 3D viewport
+                    if previewFile != nil {
                     HStack(spacing: 8) {
                         Button {
                             wireframe.toggle()
@@ -135,9 +145,11 @@ struct ScanDetailView: View {
                         }
                     }
                     .padding(12)
+                    }
                 }
 
                 // 2. Primary AR / QuickLook Button
+                if previewFile != nil {
                 Button {
                     openQuickLook(for: scan)
                 } label: {
@@ -159,6 +171,7 @@ struct ScanDetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .disabled(busyFormat != nil)
+                }
 
                 // 3. Metrics & Real-World Dimensions Card
                 VStack(alignment: .leading, spacing: 12) {
@@ -208,6 +221,7 @@ struct ScanDetailView: View {
                     Text("Экспорт 3D-модели")
                         .font(.headline)
 
+                    if previewFile != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Масштаб для STL / OBJ / PLY")
                             .font(.caption)
@@ -252,9 +266,13 @@ struct ScanDetailView: View {
                         }
                     }
 
+                    }
+
                     // Raw Photos ZIP Export for PC Photogrammetry (RealityCapture / Meshroom)
                     if scan.rawImagesFolderName != nil {
-                        Divider().overlay(Color.white.opacity(0.1))
+                        if previewFile != nil {
+                            Divider().overlay(Color.white.opacity(0.1))
+                        }
                         Button {
                             exportRawPhotosZip(scan: scan)
                         } label: {

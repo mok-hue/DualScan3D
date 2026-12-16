@@ -19,7 +19,7 @@ struct ScannerHomeView: View {
                                 .font(.largeTitle.bold())
                                 .foregroundStyle(.white)
                             Spacer()
-                            Text("v2.5")
+                            Text("v2.6")
                                 .font(.caption.bold().monospaced())
                                 .foregroundStyle(.cyan)
                                 .padding(.horizontal, 10)
@@ -31,8 +31,8 @@ struct ScannerHomeView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    // 4 Mode Cards
-                    VStack(spacing: 14) {
+                    // 5 Mode Cards
+                    VStack(spacing: 13) {
                         ForEach(ScanMode.allCases) { mode in
                             modeCard(mode)
                         }
@@ -43,7 +43,7 @@ struct ScannerHomeView: View {
                         Label("Как получить максимальную точность", systemImage: "sparkles")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.cyan)
-                        Text("• Мелкие детали (до 35 см): используйте «Фронтальная TrueDepth» (0.5–1.5 мм) или «Объекты» с сохранением исходников для RealityCapture на ПК.\n• Крупные объекты и комнаты: «LiDAR 3D-сетка» с фильтром дальности или «План комнаты».\n• В карточке скана можно сразу выбрать экспорт STL в миллиметрах (×1000) для слайсеров.")
+                        Text("• Вращающаяся платформа: выберите «Поворотный столик» (телефон на штативе + однотонный фон + AI-маска фона).\n• Мелкие детали с рук: «Объекты» (360°) или «Фронтальная TrueDepth» (0.5–1.5 мм, режим твёрдого STL).\n• Комнаты и крупные объекты: «LiDAR 3D-сетка» (4K Фото) или «План комнаты».")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -63,6 +63,9 @@ struct ScannerHomeView: View {
                 switch mode {
                 case .objectCapture:
                     ObjectCaptureScannerView { saved in onOpenScan(saved) }
+                        .environmentObject(scansManager)
+                case .turntable:
+                    TurntableScannerView { saved in onOpenScan(saved) }
                         .environmentObject(scansManager)
                 case .trueDepth:
                     TrueDepthScannerView { saved in onOpenScan(saved) }
@@ -103,7 +106,7 @@ struct ScannerHomeView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(mode.accentColor.opacity(supported ? 0.18 : 0.07))
-                        .frame(width: 58, height: 58)
+                        .frame(width: 56, height: 56)
                     Image(systemName: mode.systemImage)
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(supported ? mode.accentColor : .gray)
@@ -114,7 +117,9 @@ struct ScannerHomeView: View {
                         Text(mode.title)
                             .font(.headline)
                             .foregroundStyle(supported ? .white : .secondary)
-                        Spacer()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 4)
                         Text(supported ? mode.accuracyBadge : "Недоступно")
                             .font(.caption2.bold())
                             .padding(.horizontal, 8)
@@ -124,6 +129,7 @@ struct ScannerHomeView: View {
                                 in: Capsule()
                             )
                             .foregroundStyle(supported ? mode.accentColor : .gray)
+                            .lineLimit(1)
                     }
 
                     Text(mode.subtitle)
@@ -133,7 +139,7 @@ struct ScannerHomeView: View {
                         .lineLimit(3)
                 }
             }
-            .padding(15)
+            .padding(14)
             .background(
                 LinearGradient(
                     colors: [
